@@ -65,6 +65,11 @@ Set the same preset in the rules file and the settings page. In each cell, check
       as you walk, turn and jump, and slips from your hand when it is caught behind a wall.
 - [ ] A second player sees both, and can't take a body out of your hands.
 
+- [ ] Bodies keep what they wore: a zombie in iron and one in dyed leather armour, a player with a hat layer, a villager
+      with a job, a red and a shorn sheep, a stray, a drowned, a saddled and armoured horse, a donkey with chests, a
+      mooshroom, a pillager with its crossbow. It moves with the limbs, and a cut off arm keeps its sleeve and item.
+- [ ] A wounded living villager keeps its hat, a wounded player their hat layer and sleeves.
+
 - [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and
       wide as before. Turn it on and off in mid-game. Note the frame rate with ten bodies about.
 

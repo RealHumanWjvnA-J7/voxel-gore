@@ -4,9 +4,10 @@
 //! only note what happened, and the end of the same tick does the work.
 use crate::carve::{self, Fragment, Hit, Limits, Outcome};
 use crate::coat::coat;
-use crate::config::{Ragdolls, Server as Config};
+use crate::config::{Preset, Ragdolls, Server as Config};
 use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
+use crate::dress::{Worn, worn};
 use crate::math::{Rng, V3, add, finite, len, looking, mul, norm_or, sub};
 use crate::model::{Role, SPECIES, category, species_index};
 use crate::nerve::Life;
@@ -58,6 +59,8 @@ struct NotedDeath {
     entity: u32,
     kind: String,
     damage_type: String,
+    /// What it wore: its things are gone from it once they have dropped.
+    worn: Vec<Worn>,
 }
 /// Where a projectile met what it hit.
 #[derive(Clone)]
@@ -262,13 +265,18 @@ impl Server {
         });
     }
 
-    pub fn died(&self, e: &LivingDeathEvent<'_>) {
+    pub fn died(&self, host: &mut dyn ServerHost, e: &LivingDeathEvent<'_>) {
+        if species_index(e.kind).is_none() || self.config().preset == Preset::Off {
+            return;
+        }
+        let worn = host.entity(e.entity).map_or(Vec::new(), |of| worn(host, of));
         let mut noted = lock(&self.noted);
         if noted.deaths.len() < QUEUE {
             noted.deaths.push(NotedDeath {
                 entity: e.entity,
                 kind: e.kind.to_owned(),
                 damage_type: e.source.damage_type.to_owned(),
+                worn,
             });
         }
     }
@@ -617,6 +625,7 @@ impl World {
                 joints: Vec::new(),
             },
             life: Life::default(),
+            worn: worn(host, of),
         };
         let up = add(mul(push, 0.6), [0.0, 2.0, 0.0]);
         self.lay(host, config, level, remains, |d| {
@@ -682,6 +691,7 @@ impl World {
                 wound: blow.map(|(at, _)| stand.unplace(at)),
                 hard: blow.map_or(0.0, |(_, push)| len(push)),
             },
+            worn: death.worn.clone(),
         };
         let blast = death.damage_type.contains("explosion");
         self.lay(host, config, level, remains, |d| match blow {
@@ -1451,6 +1461,7 @@ mod tests {
                 entity: 3,
                 kind: "minecraft:zombie".into(),
                 damage_type: "minecraft:arrow".into(),
+                worn: Vec::new(),
             });
             noted.hits.push(NotedHit {
                 entity: 3,

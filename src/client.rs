@@ -6,6 +6,7 @@
 use crate::blood::{Blood, Jet, bright, shade};
 use crate::config::{Client as Looks, HOST_DOUBLE, HOST_LIMP};
 use crate::damage::Class;
+use crate::dress::{Outfit, Wardrobe, ends};
 use crate::gibs::{Block, Burst, Cord, Gibs, Hook, Kind, Mark, Spill, along};
 use crate::math::{Pose, Quat, Rng, V3, add, any_perp, cross, len, looking, mul, norm_or, sub};
 use crate::mesh::{Paint, Quad, Skin, build, painted, skin_near, skin_of};
@@ -114,6 +115,8 @@ struct Lying {
     age: u32,
     texture: String,
     meshes: Option<Vec<Vec<Batch>>>,
+    /// What each piece wears, as long as it is meshed.
+    worn: Vec<Outfit>,
     /// How far each piece was off where the server's last key frame has it. It is drawn that far
     /// off still, less and less, so that it doesn't jump.
     drift: Vec<(V3, Quat)>,
@@ -132,6 +135,7 @@ struct Lying {
 struct Scene {
     looks: Option<Looks>,
     skins: HashMap<(usize, bool, bool), Option<Arc<Skin>>>,
+    wardrobe: Wardrobe,
     /// Species whose model a resource pack replaces.
     reshaped: HashMap<usize, bool>,
     blood: Blood,
@@ -194,6 +198,7 @@ impl Client {
     pub fn reload(&self) {
         let mut s = self.scene();
         s.skins.clear();
+        s.wardrobe.clear();
         s.reshaped.clear();
         s.lying.values_mut().for_each(|l| l.meshes = None);
         let again: Vec<Holder> = s.wounds.keys().map(|id| Holder::Entity(*id)).collect();
@@ -596,6 +601,9 @@ impl Client {
             draw.scale([scale as f32; 3]);
             draw.translate(b.com.map(|v| (-v / 16.0) as f32));
             batches(draw, mesh, &l.texture, species.tissue, false);
+            if let (Some(o), Some(f)) = (l.worn.get(i), l.remains.parts.pieces.get(i)) {
+                o.draw(&species.body.parts[usize::from(f.part)], id as i32, draw);
+            }
             draw.pop();
         }
     }
@@ -752,7 +760,7 @@ fn sprays(class: Class, share: f64, broke: bool) -> f64 {
 }
 
 /// Moves what is drawn next to `p` and turns it by `q`.
-fn place(draw: &mut dyn BlockEntityDrawContext, p: V3, q: Quat) {
+pub fn place(draw: &mut dyn BlockEntityDrawContext, p: V3, q: Quat) {
     draw.translate(p.map(|v| v as f32));
     let turn = q.to_vec();
     let angle = len(turn);
@@ -760,6 +768,20 @@ fn place(draw: &mut dyn BlockEntityDrawContext, p: V3, q: Quat) {
         let axis = mul(turn, 1.0 / angle).map(|v| v as f32);
         draw.rotate_about(axis, angle.to_degrees() as f32, [0.0; 3]);
     }
+}
+fn main_layer(species: usize, slim: bool) -> &'static str {
+    if slim { "minecraft:player_slim#main" } else { SPECIES[species].layer }
+}
+/// A piece's own skin a hair outside itself, for what is painted over it.
+fn film(quads: &[Quad]) -> Option<ModelPart> {
+    let mut skin: Vec<Quad> = quads.iter().filter(|q| q.paint == Paint::Skin).copied().collect();
+    for q in &mut skin {
+        q.hurt = false;
+        let n = cross(sub(q.corners[1], q.corners[0]), sub(q.corners[2], q.corners[1]));
+        let n = mul(norm_or(n, [0.0; 3]), 0.03);
+        q.corners = q.corners.map(|c| add(c, n));
+    }
+    ready(&skin).pop().map(|b| b.part)
 }
 /// Sorts quads by their look, so that each is drawn in one go.
 fn ready(quads: &[Quad]) -> Vec<Batch> {
@@ -967,7 +989,7 @@ impl Scene {
         player: Option<u128>,
         coat: Option<&str>,
         baby: bool,
-    ) -> (String, Option<Arc<Skin>>) {
+    ) -> (String, Option<Arc<Skin>>, &'static str) {
         let s: &Species = &SPECIES[species];
         let (mut texture, mut slim) = (coat.unwrap_or(s.texture).to_owned(), false);
         if baby {
@@ -980,11 +1002,7 @@ impl Scene {
             (texture, slim) = (skin.skin.clone(), skin.slim);
         }
         let skin = self.skins.entry((species, slim, baby)).or_insert_with(|| {
-            let layer = if slim {
-                "minecraft:player_slim#main"
-            } else {
-                s.layer
-            };
+            let layer = main_layer(species, slim);
             if baby || s.loose {
                 let own = baby.then(|| layer.replace("#main", "_baby#main"));
                 let tree = own
@@ -1001,7 +1019,7 @@ impl Scene {
             }
             skin.map(Arc::new)
         });
-        (texture, skin.clone())
+        (texture, skin.clone(), main_layer(species, slim))
     }
 
     /// Whether a resource pack gives the species a model of its own.
@@ -1055,10 +1073,18 @@ impl Scene {
         let Some((layout, state)) = BodyState::decode(species, &bytes) else {
             return true;
         };
-        let (texture, skin) = self.skin(host, species, player, None, false);
+        let (texture, skin, main) = self.skin(host, species, player, None, false);
         if let Some(skin) = skin {
             let reshaped = self.reshaped(host, species);
             let mut w = wounds(layout, &state, species, texture, &skin, reshaped);
+            // A wounded part keeps the hat, the horns or the sleeve that is a part of its model.
+            for m in w.parts.iter_mut().filter(|m| !m.over && m.hanging.is_empty()) {
+                let part = &state.parts[m.part];
+                let left = (0..layout.parts[m.part].len()).filter(|i| !part.gone.get(*i));
+                let ends = ends(layout, m.part, left);
+                let more = self.wardrobe.extras(host, species, main, m.part, &ends);
+                m.ready[0].extend(more.map(|part| Batch { paint: Paint::Skin, hurt: false, part }));
+            }
             w.category = category(&kind, hostile);
             // What was already gone when it came into view has bled. A bruise doesn't bleed.
             let before = old.as_ref().map_or(0, |o| o.gone);
@@ -1116,6 +1142,7 @@ impl Scene {
                 age: 0,
                 texture: String::new(),
                 meshes: None,
+                worn: Vec::new(),
                 drift: Vec::new(),
                 held: None,
                 sent: bytes,
@@ -1169,7 +1196,7 @@ impl Scene {
         let Some(l) = self.lying.get(&id) else { return };
         let (species, player) = (l.remains.layout.species, l.remains.skin);
         let (coat, baby) = (l.remains.coat.clone(), l.remains.baby);
-        let (texture, skin) = self.skin(host, species, player, coat.as_deref(), baby);
+        let (texture, skin, main) = self.skin(host, species, player, coat.as_deref(), baby);
         let Some(l) = self.lying.get_mut(&id) else {
             return;
         };
@@ -1196,6 +1223,18 @@ impl Scene {
                 let fresh = if l.owed > 0.0 { 1.0 } else { 0.25 };
                 l.pressure = (20.0 + l.mouths.len() as f64 * 5.0).min(90.0) * fresh;
             }
+        }
+        l.worn.clear();
+        // A small one's clothes are made for another shape.
+        if !baby && skin.is_some() {
+            let pieces = &l.remains.parts.pieces;
+            let cut: Vec<_> = pieces
+                .iter()
+                .map(|f| (usize::from(f.part), ends(layout, f.part.into(), f.keep.ones())))
+                .collect();
+            let film = |i: usize| film(&meshes[i]);
+            let worn = &l.remains.worn;
+            l.worn = self.wardrobe.dress(host, species, main, &texture, worn, &cut, film);
         }
         l.meshes = Some(meshes.iter().map(|q| ready(q)).collect());
         l.texture = texture;
@@ -1954,6 +1993,7 @@ mod tests {
             stand,
             parts,
             life: crate::nerve::Life::default(),
+            worn: Vec::new(),
         };
         let mesh = |f: &crate::carve::Fragment| {
             let mut out = Vec::new();
@@ -1967,6 +2007,7 @@ mod tests {
             meshes: Some(meshes),
             remains,
             doll,
+            worn: Vec::new(),
             drift: Vec::new(),
             held: None,
             phase: Phase::Settled,
@@ -2075,8 +2116,10 @@ mod tests {
                 stand,
                 parts,
                 life: crate::nerve::Life::default(),
+                worn: Vec::new(),
             },
             doll,
+            worn: Vec::new(),
             drift: Vec::new(),
             held: None,
             phase: Phase::Moving,

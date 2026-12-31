@@ -10,6 +10,7 @@ mod client;
 mod coat;
 mod config;
 mod cut;
+mod dress;
 mod damage;
 mod gibs;
 mod math;
@@ -102,7 +103,7 @@ impl Hooks for Mod {
         let client = self.client.clone();
         let mut payloads = r.payload_handlers();
         // A player without the mod still joins; they see vanilla.
-        let mut view = payloads.registrar("3").optional();
+        let mut view = payloads.registrar("4").optional();
         let token = view.play_to_client_typed::<Splash>(
             PayloadId("voxel_gore:splash".into()),
             move |splash, cx| {
@@ -179,8 +180,8 @@ impl Hooks for Mod {
     }
     /// Last, so a death another mod cancels is never heard.
     #[listener(priority = i32::MIN)]
-    fn living_death(&self, _: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
-        self.server.died(event);
+    fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+        self.server.died(host, event);
         Flow::Continue
     }
     fn entity_join_level(

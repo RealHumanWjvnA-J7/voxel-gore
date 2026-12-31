@@ -24,6 +24,8 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   and slides down. An opened belly lets its guts hang out, and a body cut in two is held together by them until they tear.
 - **Bodies can be moved.** Walk into a body or a chunk and it is shoved along. Look at one and press **N** to pick it up by
   the part you look at: the rest dangles. Press N again to put it down. The key is under Options > Controls.
+- **The dead keep their clothes.** Armour, wool, robes, hats, horns, saddles and held items stay on the body, move with
+  the limb that wore them and are cut where it is cut.
 - **The dead can be cut up.** Blades, arrows, bullets and blasts go on carving bodies on the ground, and take pieces off.
 - **Blasts** tear craters and limbs off. A deadly one leaves a body in pieces.
 - **Ragdolls.** Up to 24 rigid pieces on ball joints with limits, thrown by the killing blow. They fall, bounce,
@@ -149,7 +151,8 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **A lost arm** drops its item once. The API can't stop a player from selecting another.
 - **Pieces** don't collide with each other or with entities. `simple` has no joints, and doesn't pretend to.
 - **Armour** goes with a lost limb as a whole slot: losing one arm hides the chestplate.
-- **Looks.** A wounded part loses the skin's outer layer. Wounded living pigs, cows and chickens show the
+- **Looks.** Armour trims, players' capes, the clothes of babies and guns in hand are not drawn on bodies. What a creature
+  drops as it dies is seen on its body too. Wounded living pigs, cows and chickens show the
   temperate texture (dead ones their own); villagers, sheep and the undead lose overlays such as clothes and wool on that part.
 - **Resource packs with their own mob models** (Fresh Animations and the like, `.jem` files) keep their head, eyes and
   all, so on a living creature head wounds are painted on it rather than cut into it.

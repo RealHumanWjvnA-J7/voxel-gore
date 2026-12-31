@@ -9,6 +9,7 @@
 //!
 //! Attachments also reach a client that comes into view later, so nothing is sent again by hand.
 use crate::carve::Fragment;
+use crate::dress::{Place, Worn};
 use crate::math::{Pose, Quat, V3};
 use crate::model::species_index;
 use crate::nerve::{Life, Nerves};
@@ -102,11 +103,17 @@ pub struct Remains {
     pub stand: Stand,
     pub parts: Assembly,
     pub life: Life,
+    /// What it wore as it died.
+    pub worn: Vec<Worn>,
 }
 
 #[derive(Default)]
 struct Out(Vec<u8>);
 impl Out {
+    fn text(&mut self, v: &str) {
+        self.u8(v.len().min(255) as u8);
+        self.0.extend(v.bytes().take(255));
+    }
     fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
@@ -122,6 +129,10 @@ impl Out {
 }
 struct In<'a>(&'a [u8]);
 impl In<'_> {
+    fn text(&mut self) -> Option<String> {
+        let n = usize::from(self.u8()?);
+        Some(std::str::from_utf8(take(&mut self.0, n)?).ok()?.to_owned())
+    }
     fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
         take(&mut self.0, N)?.try_into().ok()
     }
@@ -149,7 +160,7 @@ impl Remains {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Out::default();
         let species = &crate::model::SPECIES[self.layout.species];
-        o.u8(3);
+        o.u8(4);
         o.u8(species.kind.len() as u8);
         o.0.extend(species.kind.bytes());
         o.u8(self.layout.vs);
@@ -190,11 +201,35 @@ impl Remains {
             j.at.iter().for_each(|v| o.f32(f64::from(*v)));
             o.f32(f64::from(j.limit));
         }
+        o.u8(self.worn.len().min(255) as u8);
+        for w in self.worn.iter().take(255) {
+            match w {
+                Worn::Layer { layer, texture, tint } => {
+                    o.u8(0);
+                    o.text(layer);
+                    o.text(texture);
+                    o.u32(*tint);
+                }
+                Worn::Gear { layer, kind, asset, dye, foil } => {
+                    o.u8(1);
+                    [layer, kind, asset].iter().for_each(|t| o.text(t));
+                    o.u32(dye.map_or(u32::MAX, |d| d & 0xFF_FFFF));
+                    o.u8((*foil).into());
+                }
+                Worn::Item { place, stack } => {
+                    o.u8(2);
+                    o.u8(*place as u8);
+                    o.u32(stack.len() as u32);
+                    o.0.extend(stack);
+                }
+                Worn::Chests => o.u8(3),
+            }
+        }
         o.0
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut i = In(bytes);
-        if i.u8()? != 3 {
+        if i.u8()? != 4 {
             return None;
         }
         let n = usize::from(i.u8()?);
@@ -256,6 +291,31 @@ impl Remains {
             }
             parts.joints.push(Joint { a, b, at, limit });
         }
+        let mut worn = Vec::new();
+        for _ in 0..i.u8()? {
+            worn.push(match i.u8()? {
+                0 => Worn::Layer { layer: i.text()?, texture: i.text()?, tint: i.u32()? },
+                1 => Worn::Gear {
+                    layer: i.text()?,
+                    kind: i.text()?,
+                    asset: i.text()?,
+                    dye: Some(i.u32()?).filter(|d| *d != u32::MAX),
+                    foil: i.u8()? != 0,
+                },
+                2 => {
+                    let place = match i.u8()? {
+                        0 => Place::Right,
+                        1 => Place::Left,
+                        2 => Place::Head,
+                        _ => return None,
+                    };
+                    let n = i.u32()? as usize;
+                    Worn::Item { place, stack: take(&mut i.0, n)?.to_vec() }
+                }
+                3 => Worn::Chests,
+                _ => return None,
+            });
+        }
         i.0.is_empty().then_some(Self {
             layout,
             victim,
@@ -267,6 +327,7 @@ impl Remains {
             stand,
             parts,
             life,
+            worn,
         })
     }
     /// The nerves of the ragdoll `doll` of these remains.
@@ -386,6 +447,18 @@ mod tests {
             },
             parts: assemble(layout, &body, true),
             life: Life { seconds: 6.5, seed: 77, wound: Some([1.0, 2.5, -3.0]), hard: 4.0 },
+            worn: vec![
+                Worn::Layer { layer: "minecraft:sheep#wool".into(), texture: "a/b".into(), tint: 0xFF_8800 },
+                Worn::Gear {
+                    layer: "minecraft:player#helmet".into(),
+                    kind: "humanoid".into(),
+                    asset: "minecraft:iron".into(),
+                    dye: None,
+                    foil: true,
+                },
+                Worn::Item { place: Place::Left, stack: vec![10, 0, 3] },
+                Worn::Chests,
+            ],
         }
     }
     #[test]
