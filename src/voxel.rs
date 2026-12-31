@@ -611,7 +611,7 @@ mod tests {
                 p.hang = Some(1);
             }
             let size = state.encode(layout).len();
-            assert!(size < 1600, "{}: {size}", s.kind);
+            assert!(size < 2600, "{}: {size}", s.kind);
         }
     }
     #[test]

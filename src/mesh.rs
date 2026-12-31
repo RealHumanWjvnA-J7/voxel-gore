@@ -87,6 +87,59 @@ pub fn skin_of(tree: &ModelPart, body: &BodyDef) -> Option<Skin> {
     Some(Skin(parts))
 }
 
+/// The textures for a body whose boxes are only near the model's: each takes the box of its part
+/// nearest it in size, and stretches that one's texture over its own shape.
+pub fn skin_near(tree: &ModelPart, body: &BodyDef) -> Skin {
+    fn boxes<'a>(part: &'a ModelPart, out: &mut Vec<&'a [mod_api::ModelPolygon; 6]>) {
+        out.extend(part.polygons.as_chunks::<6>().0);
+        part.children().for_each(|(_, c)| boxes(c, out));
+    }
+    fn like<'a>(tree: &'a ModelPart, words: &[&str], side: &str) -> Option<&'a ModelPart> {
+        tree.children().find_map(|(n, c)| {
+            let fits = words.iter().any(|w| n.contains(w)) && n.contains(side);
+            fits.then_some(c).or_else(|| like(c, words, side))
+        })
+    }
+    let part = |def: &crate::model::PartDef| {
+        use crate::model::Role;
+        let (words, side): (&[&str], _) = match def.role {
+            Role::Head => (&["head"], ""),
+            Role::Torso => (&["body", "bone"], ""),
+            Role::Arm(right) => (&["arm"], if right { "right" } else { "left" }),
+            Role::Leg(right) => (
+                &["leg", "foot", "haunch"],
+                if right { "right" } else { "left" },
+            ),
+            Role::Extra => (&["tail"], ""),
+        };
+        let own = find(tree, def.name, [0.0; 3]).map(|f| f.0);
+        let mut all = Vec::new();
+        if let Some(part) = own.or_else(|| like(tree, words, side)) {
+            boxes(part, &mut all);
+        }
+        let skins: Vec<BoxSkin> = all.iter().filter_map(|b| box_skin(b, [0.0; 3])).collect();
+        def.boxes
+            .iter()
+            .map(|b| {
+                let size = |s: &BoxSkin, a: usize| s.max[a] - s.min[a];
+                let off = |s: &BoxSkin| -> f64 {
+                    (0..3)
+                        .map(|a| (size(s, a) - f64::from(b.size[a])).abs())
+                        .sum()
+                };
+                let near = skins.iter().min_by(|x, y| off(x).total_cmp(&off(y)))?;
+                let min = b.min.map(f64::from);
+                Some(BoxSkin {
+                    min,
+                    max: std::array::from_fn(|a| min[a] + f64::from(b.size[a])),
+                    faces: near.faces,
+                })
+            })
+            .collect()
+    };
+    Skin(body.parts.iter().map(part).collect())
+}
+
 fn find<'a>(tree: &'a ModelPart, name: &str, at: [f32; 3]) -> Option<(&'a ModelPart, [f32; 3])> {
     for (n, c) in tree.children() {
         let p = c.initial_pose();
@@ -111,52 +164,56 @@ fn closest(part: &ModelPart, by: V3, min: V3, max: V3, slack: f64) -> Option<Box
         .0
         .iter()
         .filter_map(|faces| {
-            let mut skin = BoxSkin {
-                min: [f64::INFINITY; 3],
-                max: [f64::NEG_INFINITY; 3],
-                faces: [None; 6],
-            };
-            for v in faces.iter().flat_map(|f| &f.vertices) {
-                let at = add(v.pos.map(f64::from), by);
-                for (a, at) in at.into_iter().enumerate() {
-                    skin.min[a] = skin.min[a].min(at);
-                    skin.max[a] = skin.max[a].max(at);
-                }
-            }
+            let skin = box_skin(faces, by)?;
             let off = (0..3)
                 .map(|a| {
                     let (low, high) = (skin.min[a] - min[a], skin.max[a] - max[a]);
                     low.abs().max(high.abs())
                 })
                 .fold(0.0, f64::max);
-            for f in faces {
-                let axis =
-                    (0..3).max_by(|&a, &b| f.normal[a].abs().total_cmp(&f.normal[b].abs()))?;
-                let [s, t] = plane(axis);
-                // The texture at the face's corner with these ends of its two axes.
-                let corner = |high_s: bool, high_t: bool| {
-                    f.vertices.iter().find_map(|v| {
-                        let on = |a: usize, high: bool| {
-                            let end = if high { skin.max[a] } else { skin.min[a] };
-                            (f64::from(v.pos[a]) + by[a] - end).abs() < 0.01
-                        };
-                        (on(s, high_s) && on(t, high_t))
-                            .then(|| [f64::from(v.u) * 16.0, f64::from(v.v) * 16.0])
-                    })
-                };
-                let at = corner(false, false)?;
-                let (a, b) = (corner(true, false)?, corner(false, true)?);
-                skin.faces[axis * 2 + usize::from(f.normal[axis] > 0.0)] = Some(Face {
-                    at,
-                    a: [a[0] - at[0], a[1] - at[1]],
-                    b: [b[0] - at[0], b[1] - at[1]],
-                });
-            }
             Some((off, skin))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .filter(|(off, _)| *off <= slack)
         .map(|(_, skin)| skin)
+}
+/// Where a baked box, its six faces, is and how it is textured.
+fn box_skin(faces: &[mod_api::ModelPolygon; 6], by: V3) -> Option<BoxSkin> {
+    let mut skin = BoxSkin {
+        min: [f64::INFINITY; 3],
+        max: [f64::NEG_INFINITY; 3],
+        faces: [None; 6],
+    };
+    for v in faces.iter().flat_map(|f| &f.vertices) {
+        let at = add(v.pos.map(f64::from), by);
+        for (a, at) in at.into_iter().enumerate() {
+            skin.min[a] = skin.min[a].min(at);
+            skin.max[a] = skin.max[a].max(at);
+        }
+    }
+    for f in faces {
+        let axis = (0..3).max_by(|&a, &b| f.normal[a].abs().total_cmp(&f.normal[b].abs()))?;
+        let [s, t] = plane(axis);
+        // The texture at the face's corner with these ends of its two axes.
+        let corner = |high_s: bool, high_t: bool| {
+            f.vertices.iter().find_map(|v| {
+                let on = |a: usize, high: bool| {
+                    let end = if high { skin.max[a] } else { skin.min[a] };
+                    (f64::from(v.pos[a]) + by[a] - end).abs() < 0.01
+                };
+                (on(s, high_s) && on(t, high_t))
+                    .then(|| [f64::from(v.u) * 16.0, f64::from(v.v) * 16.0])
+            })
+        };
+        let at = corner(false, false)?;
+        let (a, b) = (corner(true, false)?, corner(false, true)?);
+        skin.faces[axis * 2 + usize::from(f.normal[axis] > 0.0)] = Some(Face {
+            at,
+            a: [a[0] - at[0], a[1] - at[1]],
+            b: [b[0] - at[0], b[1] - at[1]],
+        });
+    }
+    Some(skin)
 }
 
 /// The quads around the voxels `keep` of part `part`.

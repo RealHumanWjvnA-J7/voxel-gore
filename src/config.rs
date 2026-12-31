@@ -45,6 +45,8 @@ pub struct Server {
     /// Multiplies every hit's share of the victim's health before it is carved.
     pub severity: f64,
     pub dismember: bool,
+    /// Hits carve bodies that already lie.
+    pub cut_bodies: bool,
     pub hang_chance: f64,
     pub ragdolls: Ragdolls,
     pub impulse: f64,
@@ -68,6 +70,7 @@ impl Server {
             preset,
             severity: preset.pick([0.0, 0.6, 1.0, 1.25, 1.75]),
             dismember: preset >= Preset::Medium,
+            cut_bodies: true,
             hang_chance: preset.pick([0.0, 0.0, 0.6, 0.5, 0.3]),
             ragdolls: if preset == Preset::Off {
                 Ragdolls::Off
@@ -167,6 +170,7 @@ impl Server {
         match key {
             "severity" => self.severity = number(value, 0.0, 10.0)?,
             "dismemberment" => self.dismember = yes(value)?,
+            "mutilate_bodies" => self.cut_bodies = yes(value)?,
             "tendon_chance" => self.hang_chance = number(value, 0.0, 1.0)?,
             "ragdolls" => {
                 self.ragdolls = match value {
@@ -243,7 +247,10 @@ pub struct Client {
     pub particle_size: f32,
     /// The most drops in the air, and the most stains.
     pub drops: usize,
+    /// Blood stays where it lands.
     pub pools: bool,
+    /// Rain and water carry it off.
+    pub wash: bool,
     pub wounds: bool,
     pub dismember: bool,
     pub ragdolls: bool,
@@ -322,6 +329,7 @@ impl Client {
             particle_size: (preset.pick([0.0, 0.8, 1.0, 1.15, 1.4]) * number("blood.size")) as f32,
             drops: preset.pick([0, 200, 500, 900, 1600]),
             pools: over("blood.pools", preset >= Preset::Medium),
+            wash: on("blood.wash"),
             wounds: over("body.wounds", preset != Preset::Off),
             dismember: over("body.dismemberment", preset >= Preset::Medium),
             ragdolls: over("body.ragdolls", preset != Preset::Off),
@@ -365,6 +373,7 @@ pub fn settings() -> Vec<mod_api::BuiltSettingSpec> {
         b.range("amount", 0.0, 4.0, 0.1, 1.0);
         b.range("size", 0.2, 3.0, 0.1, 1.0);
         b.choice("pools", over(), 0);
+        b.toggle("wash", true);
     });
     b.group("body", |b| {
         b.choice("wounds", over(), 0);

@@ -7,7 +7,9 @@
 mod blood;
 mod carve;
 mod client;
+mod coat;
 mod config;
+mod cut;
 mod damage;
 mod math;
 mod mesh;
@@ -18,15 +20,16 @@ mod state;
 mod voxel;
 
 use mod_api::*;
-use state::Splash;
-use std::sync::Arc;
+use state::{Splash, Strike};
+use std::sync::{Arc, OnceLock};
 
 const ID: &str = "voxel_gore";
 
 #[derive(Default)]
 struct Mod {
-    server: server::Server,
+    server: Arc<server::Server>,
     client: Arc<client::Client>,
+    strike: OnceLock<ToServer<Strike>>,
 }
 
 impl Mod {
@@ -84,6 +87,21 @@ impl Hooks for Mod {
             },
         );
         let _ = server::SPLASH.set(token);
+        let server = self.server.clone();
+        let strike = view.play_to_server_typed::<Strike>(
+            PayloadId("voxel_gore:strike".into()),
+            move |_, cx| {
+                let player = cx.player().map_err(|e| format!("{e:?}"))?;
+                server.strike(player.uuid());
+                Ok(())
+            },
+        );
+        let _ = self.strike.set(strike);
+        r.declare_service(&server::ROUNDS);
+        let server = self.server.clone();
+        r.provide_service(&server::ROUNDS, move || {
+            Box::new(server::Told(server.clone()))
+        });
     }
 
     // The rules: a file per world.
@@ -140,6 +158,14 @@ impl Hooks for Mod {
             self.server.joined(player.entity().id());
         }
     }
+    fn explosion_start(&self, _: &mut dyn ServerHost, event: &mut ExplosionStartEvent<'_>) -> Flow {
+        let e = event.explosion;
+        self.server.fuse(e.center, f64::from(e.radius));
+        Flow::Continue
+    }
+    fn explosion_detonate(&self, _: &mut dyn ServerHost, event: &mut ExplosionDetonateEvent<'_>) {
+        self.server.blast(event.dimension, event.center);
+    }
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         if let ServerTickPhase::ServerTickEnd {
             world_running: true,
@@ -162,6 +188,31 @@ impl Hooks for Mod {
     }
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         self.client.tick(host);
+    }
+    /// A body on the ground is no target the game knows: a blow at one is this mod's own.
+    fn interaction_key_mapping_triggered(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut InteractionKeyMappingTriggeredEvent,
+    ) -> Flow {
+        if event.key != InteractionKey::Attack
+            || event.cancelled
+            || matches!(host.crosshair_target(), Some(CrosshairTarget::Entity { .. }))
+        {
+            return Flow::Continue;
+        }
+        let Some(body) = self.client.struck(host) else {
+            return Flow::Continue;
+        };
+        if event.attempt == InteractionAttempt::Press
+            && let Some(strike) = self.strike.get()
+            && strike.send(host, &Strike { body: body as i32 }).is_err()
+        {
+            // The server is without this mod.
+            return Flow::Continue;
+        }
+        // It swings, and what is behind the body isn't dug.
+        Flow::Cancel
     }
     fn setting_changed(&self, _: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
         if event.mod_id == ID {

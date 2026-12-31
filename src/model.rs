@@ -109,6 +109,9 @@ pub struct Species {
     pub body: &'static BodyDef,
     pub tissue: Tissue,
     pub scale: f64,
+    /// The boxes are only near the model's: it lives as the game draws it, and its wounds and
+    /// lost limbs show once it is dead.
+    pub loose: bool,
 }
 
 const fn b(x: f32, y: f32, z: f32, w: u8, h: u8, d: u8) -> BoxDef {
@@ -494,8 +497,211 @@ body!(
     ),
 );
 
+// The bodies below stand for models with more or oddly turned boxes. Each is the main shapes only,
+// one trunk for what the model makes of several, and takes its texture from the nearest box.
+macro_rules! four_legs {
+    ($name:ident, $body:expr, $head:expr,
+     hind [$hx:literal, $hy:literal, $hz:literal] $hb:expr,
+     front [$fx:literal, $fy:literal, $fz:literal] $fb:expr $(, $more:expr)*) => {
+        body!(
+            $name,
+            Quadruped,
+            $body,
+            $head,
+            p("right_hind_leg", Role::Leg(R), [-$hx, $hy, $hz], 0.0, &[$hb]),
+            p("left_hind_leg", Role::Leg(L), [$hx, $hy, $hz], 0.0, &[$hb]),
+            p("right_front_leg", Role::Leg(R), [-$fx, $fy, $fz], 0.0, &[$fb]),
+            p("left_front_leg", Role::Leg(L), [$fx, $fy, $fz], 0.0, &[$fb]),
+            $($more,)*
+        );
+    };
+}
+four_legs!(
+    HORSE,
+    p("body", Role::Torso, [0.0, 11.0, 5.0], 0.0, &[b(-5.0, -8.0, -17.0, 10, 10, 22)]),
+    p(
+        "head_parts",
+        Role::Head,
+        [0.0, 4.0, -12.0],
+        std::f32::consts::FRAC_PI_6,
+        &[
+            b(-2.0, -6.0, -2.0, 4, 12, 7),
+            b(-3.0, -11.0, -2.0, 6, 5, 7),
+            b(-2.0, -11.0, -7.0, 4, 5, 5),
+        ]
+    ),
+    hind [3.0, 13.0, 8.0] b(-2.0, 0.0, -2.0, 4, 11, 4),
+    front [3.0, 13.0, -9.0] b(-2.0, 0.0, -2.0, 4, 11, 4),
+    p("tail", Role::Extra, [0.0, 6.0, 10.0], std::f32::consts::FRAC_PI_6, &[b(-1.5, 0.0, 0.0, 3, 14, 4)])
+);
+four_legs!(
+    LLAMA,
+    p("body", Role::Torso, [0.0, 5.0, 2.0], DOWN, &[b(-6.0, -10.0, -7.0, 12, 18, 10)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 7.0, -6.0],
+        0.0,
+        &[b(-4.0, -12.0, -6.0, 8, 18, 6), b(-2.0, -14.0, -10.0, 4, 4, 9)]
+    ),
+    hind [3.5, 10.0, 6.0] b(-2.0, 0.0, -2.0, 4, 14, 4),
+    front [3.5, 10.0, -5.0] b(-2.0, 0.0, -2.0, 4, 14, 4)
+);
+four_legs!(
+    CAMEL,
+    p("body", Role::Torso, [0.0, 4.0, 9.5], 0.0, &[b(-7.5, -12.0, -23.5, 15, 12, 27)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 1.0, -10.0],
+        0.0,
+        &[
+            b(-3.5, -7.0, -15.0, 7, 8, 19),
+            b(-3.5, -21.0, -15.0, 7, 14, 7),
+            b(-2.5, -21.0, -21.0, 5, 5, 6),
+        ]
+    ),
+    hind [4.9, 1.0, 9.5] b(-2.5, 2.0, -2.5, 5, 21, 5),
+    front [4.9, 1.0, -10.5] b(-2.5, 2.0, -2.5, 5, 21, 5)
+);
+four_legs!(
+    GOAT,
+    p("body", Role::Torso, [0.0, 24.0, 0.0], 0.0, &[b(-5.0, -18.0, -8.0, 10, 12, 17)]),
+    p("head", Role::Head, [0.0, 9.0, -7.0], 0.0, &[b(-2.5, -7.0, -7.0, 5, 8, 8)]),
+    hind [2.5, 18.0, 6.0] b(-1.5, 0.0, -1.5, 3, 6, 3),
+    front [2.5, 14.0, -4.5] b(-1.5, 0.0, -1.5, 3, 10, 3)
+);
+four_legs!(
+    WOLF,
+    p("body", Role::Torso, [0.0, 14.0, 2.0], DOWN, &[b(-3.0, -8.0, -3.0, 6, 15, 6)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 13.5, -7.0],
+        0.0,
+        &[b(-3.0, -3.0, -2.0, 6, 6, 4), b(-1.5, 0.0, -5.0, 3, 3, 4)]
+    ),
+    hind [1.5, 16.0, 7.0] b(-1.0, 0.0, -1.0, 2, 8, 2),
+    front [1.5, 16.0, -4.0] b(-1.0, 0.0, -1.0, 2, 8, 2),
+    p("tail", Role::Extra, [0.0, 12.0, 8.0], 0.6283, &[b(-1.0, 0.0, -1.0, 2, 8, 2)])
+);
+four_legs!(
+    FOX,
+    p("body", Role::Torso, [0.0, 16.0, -6.0], DOWN, &[b(-3.0, 4.0, -3.5, 6, 11, 6)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 16.5, -3.0],
+        0.0,
+        &[b(-4.0, -2.0, -5.0, 8, 6, 6), b(-2.0, 2.0, -8.0, 4, 2, 3)]
+    ),
+    hind [2.0, 17.5, 7.0] b(-1.0, 0.5, -1.0, 2, 6, 2),
+    front [2.0, 17.5, 0.0] b(-1.0, 0.5, -1.0, 2, 6, 2),
+    p("tail", Role::Extra, [0.0, 15.0, 8.0], 1.4, &[b(-2.0, 0.0, -2.5, 4, 9, 5)])
+);
+four_legs!(
+    CAT,
+    p("body", Role::Torso, [0.0, 12.0, -10.0], DOWN, &[b(-2.0, 3.0, -8.0, 4, 16, 6)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 15.0, -9.0],
+        0.0,
+        &[b(-2.5, -2.0, -3.0, 5, 4, 5), b(-1.5, 0.0, -4.0, 3, 2, 2)]
+    ),
+    hind [1.0, 18.0, 6.0] b(-1.0, 0.0, -1.0, 2, 6, 2),
+    front [1.0, 18.0, -4.0] b(-1.0, 0.0, -1.0, 2, 6, 2),
+    p("tail1", Role::Extra, [0.0, 15.0, 8.0], 0.9, &[b(-0.5, 0.0, 0.0, 1, 8, 1)])
+);
+four_legs!(
+    RABBIT,
+    p("body", Role::Torso, [0.0, 18.0, 6.0], 0.0, &[b(-3.0, -2.0, -8.0, 6, 5, 10)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 16.0, -1.0],
+        0.0,
+        &[
+            b(-2.5, -4.0, -5.0, 5, 4, 5),
+            b(0.5, -9.0, -1.0, 2, 5, 1),
+            b(-2.5, -9.0, -1.0, 2, 5, 1),
+        ]
+    ),
+    hind [2.0, 20.0, 6.0] b(-1.0, 0.0, -3.0, 2, 4, 5),
+    front [2.0, 20.0, -1.0] b(-1.0, 0.0, -1.0, 2, 4, 2)
+);
+four_legs!(
+    BEAR,
+    p("body", Role::Torso, [0.0, 9.0, 12.0], DOWN, &[b(-6.0, -25.0, -7.0, 12, 26, 11)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 10.0, -14.0],
+        0.0,
+        &[b(-3.5, -3.0, -5.0, 7, 7, 7), b(-2.5, 1.0, -8.0, 5, 3, 3)]
+    ),
+    hind [4.0, 14.0, 6.0] b(-2.0, 0.0, -2.0, 4, 10, 8),
+    front [4.0, 14.0, -8.0] b(-2.0, 0.0, -2.0, 4, 10, 6)
+);
+four_legs!(
+    PANDA,
+    p("body", Role::Torso, [0.0, 10.0, 0.0], DOWN, &[b(-9.5, -13.0, -6.5, 19, 26, 13)]),
+    p(
+        "head",
+        Role::Head,
+        [0.0, 11.5, -14.0],
+        0.0,
+        &[b(-6.5, -5.0, -7.0, 13, 10, 9), b(-3.5, 0.0, -9.0, 7, 5, 2)]
+    ),
+    hind [5.5, 15.0, 9.0] b(-3.0, 0.0, -3.0, 6, 9, 6),
+    front [5.5, 15.0, -9.0] b(-3.0, 0.0, -3.0, 6, 9, 6)
+);
+four_legs!(
+    TURTLE,
+    p("body", Role::Torso, [0.0, 11.0, -10.0], DOWN, &[b(-9.5, 3.0, -11.0, 19, 20, 7)]),
+    p("head", Role::Head, [0.0, 19.0, -8.0], 0.0, &[b(-3.0, -1.0, -5.0, 6, 5, 6)]),
+    hind [6.0, 22.0, 11.0] b(-2.0, 0.0, 0.0, 4, 1, 9),
+    front [9.0, 21.0, -4.0] b(-3.0, 0.0, -5.0, 6, 1, 9)
+);
+four_legs!(
+    HOGLIN,
+    p("body", Role::Torso, [0.0, 7.0, 0.0], 0.0, &[b(-8.0, -7.0, -13.0, 16, 14, 26)]),
+    p("head", Role::Head, [0.0, 2.0, -12.0], 0.8727, &[b(-7.0, -3.0, -19.0, 14, 6, 19)]),
+    hind [5.0, 13.0, 10.0] b(-2.5, 0.0, -2.5, 5, 11, 5),
+    front [4.0, 10.0, -8.5] b(-3.0, 0.0, -3.0, 6, 14, 6)
+);
+four_legs!(
+    ARMADILLO,
+    p("body", Role::Torso, [0.0, 21.0, 4.0], 0.0, &[b(-4.0, -7.0, -10.0, 8, 8, 12)]),
+    p("head", Role::Head, [0.0, 19.0, -6.0], 0.0, &[b(-1.5, -2.0, -5.0, 3, 4, 5)]),
+    hind [2.0, 21.0, 4.0] b(-1.0, 0.0, -1.0, 2, 3, 2),
+    front [2.0, 21.0, -4.0] b(-1.0, 0.0, -1.0, 2, 3, 2)
+);
+body!(
+    ILLAGER,
+    Humanoid,
+    V_TORSO,
+    V_HEAD,
+    p(
+        "right_arm",
+        Role::Arm(R),
+        [-5.0, 2.0, 0.0],
+        0.0,
+        &[b(-3.0, -2.0, -2.0, 4, 12, 4)]
+    ),
+    p(
+        "left_arm",
+        Role::Arm(L),
+        [5.0, 2.0, 0.0],
+        0.0,
+        &[b(-1.0, -2.0, -2.0, 4, 12, 4)]
+    ),
+    V_R_LEG,
+    V_L_LEG,
+);
+
 macro_rules! species {
-    ($($name:literal $layer:literal $texture:literal $body:ident $tissue:ident $scale:literal;)+) => {
+    ($($name:literal $layer:literal $texture:literal $body:ident $tissue:ident $scale:literal $loose:literal;)+) => {
         pub static SPECIES: &[Species] = &[$(Species {
             kind: concat!("minecraft:", $name),
             layer: concat!("minecraft:", $layer, "#main"),
@@ -503,32 +709,61 @@ macro_rules! species {
             body: &$body,
             tissue: Tissue::$tissue,
             scale: $scale,
+            loose: $loose,
         }),+];
     };
 }
 species! {
-    "player" "player" "entity/player/wide/steve" HUMANOID Flesh 0.9375;
-    "zombie" "zombie" "entity/zombie/zombie" HUMANOID Rotten 1.0;
-    "husk" "husk" "entity/zombie/husk" HUMANOID Rotten 1.0625;
-    "drowned" "drowned" "entity/zombie/drowned" HUMANOID Rotten 1.0;
-    "zombified_piglin" "zombified_piglin" "entity/piglin/zombified_piglin" PIGLIN Rotten 1.0;
-    "piglin" "piglin" "entity/piglin/piglin" PIGLIN Flesh 1.0;
-    "piglin_brute" "piglin_brute" "entity/piglin/piglin_brute" PIGLIN Flesh 1.0;
-    "skeleton" "skeleton" "entity/skeleton/skeleton" SKELETON Bone 1.0;
-    "stray" "stray" "entity/skeleton/stray" SKELETON Bone 1.0;
-    "bogged" "bogged" "entity/skeleton/bogged" SKELETON Bone 1.0;
-    "wither_skeleton" "wither_skeleton" "entity/skeleton/wither_skeleton" SKELETON Bone 1.2;
-    "enderman" "enderman" "entity/enderman/enderman" ENDERMAN Ender 1.0;
-    "villager" "villager" "entity/villager/villager" VILLAGER Flesh 0.9375;
-    "wandering_trader" "wandering_trader" "entity/wandering_trader/wandering_trader" VILLAGER Flesh 0.9375;
-    "witch" "witch" "entity/witch/witch" VILLAGER Flesh 0.9375;
-    "pig" "pig" "entity/pig/pig_temperate" PIG Flesh 1.0;
-    "cow" "cow" "entity/cow/cow_temperate" COW Flesh 1.0;
-    "mooshroom" "mooshroom" "entity/cow/mooshroom_red" COW Flesh 1.0;
-    "sheep" "sheep" "entity/sheep/sheep" SHEEP Flesh 1.0;
-    "chicken" "chicken" "entity/chicken/chicken_temperate" CHICKEN Flesh 1.0;
-    "creeper" "creeper" "entity/creeper/creeper" CREEPER Plant 1.0;
-    "iron_golem" "iron_golem" "entity/iron_golem/iron_golem" IRON_GOLEM Metal 1.0;
+    "player" "player" "entity/player/wide/steve" HUMANOID Flesh 0.9375 false;
+    "zombie" "zombie" "entity/zombie/zombie" HUMANOID Rotten 1.0 false;
+    "husk" "husk" "entity/zombie/husk" HUMANOID Rotten 1.0625 false;
+    "drowned" "drowned" "entity/zombie/drowned" HUMANOID Rotten 1.0 false;
+    "zombified_piglin" "zombified_piglin" "entity/piglin/zombified_piglin" PIGLIN Rotten 1.0 false;
+    "piglin" "piglin" "entity/piglin/piglin" PIGLIN Flesh 1.0 false;
+    "piglin_brute" "piglin_brute" "entity/piglin/piglin_brute" PIGLIN Flesh 1.0 false;
+    "skeleton" "skeleton" "entity/skeleton/skeleton" SKELETON Bone 1.0 false;
+    "stray" "stray" "entity/skeleton/stray" SKELETON Bone 1.0 false;
+    "bogged" "bogged" "entity/skeleton/bogged" SKELETON Bone 1.0 false;
+    "wither_skeleton" "wither_skeleton" "entity/skeleton/wither_skeleton" SKELETON Bone 1.2 false;
+    "enderman" "enderman" "entity/enderman/enderman" ENDERMAN Ender 1.0 false;
+    "villager" "villager" "entity/villager/villager" VILLAGER Flesh 0.9375 false;
+    "wandering_trader" "wandering_trader" "entity/wandering_trader/wandering_trader" VILLAGER Flesh 0.9375 false;
+    "witch" "witch" "entity/witch/witch" VILLAGER Flesh 0.9375 false;
+    "pig" "pig" "entity/pig/pig_temperate" PIG Flesh 1.0 false;
+    "cow" "cow" "entity/cow/cow_temperate" COW Flesh 1.0 false;
+    "mooshroom" "mooshroom" "entity/cow/mooshroom_red" COW Flesh 1.0 false;
+    "sheep" "sheep" "entity/sheep/sheep" SHEEP Flesh 1.0 false;
+    "chicken" "chicken" "entity/chicken/chicken_temperate" CHICKEN Flesh 1.0 false;
+    "creeper" "creeper" "entity/creeper/creeper" CREEPER Plant 1.0 false;
+    "iron_golem" "iron_golem" "entity/iron_golem/iron_golem" IRON_GOLEM Metal 1.0 false;
+    "horse" "horse" "entity/horse/horse_brown" HORSE Flesh 1.1 true;
+    "donkey" "donkey" "entity/horse/donkey" HORSE Flesh 0.87 true;
+    "mule" "mule" "entity/horse/mule" HORSE Flesh 0.92 true;
+    "skeleton_horse" "skeleton_horse" "entity/horse/horse_skeleton" HORSE Bone 1.0 true;
+    "zombie_horse" "zombie_horse" "entity/horse/horse_zombie" HORSE Rotten 1.0 true;
+    "llama" "llama" "entity/llama/llama_creamy" LLAMA Flesh 1.0 true;
+    "trader_llama" "trader_llama" "entity/llama/llama_creamy" LLAMA Flesh 1.0 true;
+    "camel" "camel" "entity/camel/camel" CAMEL Flesh 1.0 true;
+    "camel_husk" "camel" "entity/camel/camel_husk" CAMEL Rotten 1.0 true;
+    "goat" "goat" "entity/goat/goat" GOAT Flesh 1.0 true;
+    "wolf" "wolf" "entity/wolf/wolf" WOLF Flesh 1.0 true;
+    "fox" "fox" "entity/fox/fox" FOX Flesh 1.0 true;
+    "cat" "cat" "entity/cat/cat_tabby" CAT Flesh 0.8 true;
+    "ocelot" "ocelot" "entity/cat/ocelot" CAT Flesh 1.0 true;
+    "rabbit" "rabbit" "entity/rabbit/rabbit_brown" RABBIT Flesh 0.6 true;
+    "polar_bear" "polar_bear" "entity/bear/polarbear" BEAR Flesh 1.2 true;
+    "panda" "panda" "entity/panda/panda" PANDA Flesh 1.0 true;
+    "turtle" "turtle" "entity/turtle/turtle" TURTLE Flesh 1.0 true;
+    "armadillo" "armadillo" "entity/armadillo/armadillo" ARMADILLO Flesh 1.0 true;
+    "hoglin" "hoglin" "entity/hoglin/hoglin" HOGLIN Flesh 1.0 true;
+    "zoglin" "zoglin" "entity/hoglin/zoglin" HOGLIN Rotten 1.0 true;
+    "zombie_villager" "zombie_villager" "entity/zombie_villager/zombie_villager" ILLAGER Rotten 1.0 true;
+    "frostbite" "frostbite" "entity/zombie/frostbite" HUMANOID Rotten 1.0 true;
+    "parched" "parched" "entity/skeleton/parched" SKELETON Bone 1.0 true;
+    "pillager" "pillager" "entity/illager/pillager" ILLAGER Flesh 0.9375 true;
+    "vindicator" "vindicator" "entity/illager/vindicator" ILLAGER Flesh 0.9375 true;
+    "evoker" "evoker" "entity/illager/evoker" ILLAGER Flesh 0.9375 true;
+    "illusioner" "illusioner" "entity/illager/illusioner" ILLAGER Flesh 0.9375 true;
 }
 
 /// `kind`'s index in [`SPECIES`]. A player's arms are the wide model's on the server, which isn't

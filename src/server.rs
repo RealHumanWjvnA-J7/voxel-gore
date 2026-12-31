@@ -3,7 +3,9 @@
 //! A damage hook runs in the middle of the hit, with no way to write to the entity. So the hooks
 //! only note what happened, and the end of the same tick does the work.
 use crate::carve::{self, Fragment, Hit, Limits, Outcome};
+use crate::coat::coat;
 use crate::config::{Ragdolls, Server as Config};
+use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
 use crate::math::{Rng, V3, add, finite, len, mul, norm_or, sub};
 use crate::model::{Role, SPECIES, category, species_index};
@@ -15,10 +17,10 @@ use crate::voxel::{BodyState, Layout};
 use mod_api::{
     AttributeModifier, AttributeOperation, EntityRef, EntitySpawn, Hand, Holder, HurtSource,
     Identifier, ItemStack, LevelRandomHost, LevelRef, LivingDamagePostEvent, LivingDeathEvent,
-    MainHand, MobCategory, ModifierLifetime, Pose as Stance, ServerHost, SoundSource, SpawnBody,
-    ToClient,
+    ClipBlock, ClipFluid, MainHand, MobCategory, ModifierLifetime, Pose as Stance, ServerHost,
+    ServiceKey, SoundSource, SpawnBody, ToClient,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub static SPLASH: OnceLock<ToClient<Splash>> = OnceLock::new();
@@ -31,6 +33,10 @@ const KEY_FRAME: u32 = 10;
 const HEAL_EVERY: u64 = 10;
 /// How far blood is told of. Clients draw less by their own distance.
 const NEAR: f64 = 96.0;
+/// Ticks between two of a player's blows at bodies.
+const STRIKE_EVERY: u64 = 4;
+/// Blasts and blows are measured against this health where nothing living takes them.
+const HEALTH: f64 = 20.0;
 
 struct NotedHit {
     entity: u32,
@@ -56,6 +62,18 @@ struct Impact {
     vel: V3,
     kind: String,
 }
+/// A round's way through the world in one tick, as a gun mod tells of it.
+struct Round {
+    dimension: String,
+    from: V3,
+    to: V3,
+    damage: f64,
+}
+struct Blast {
+    dimension: String,
+    at: V3,
+    radius: f64,
+}
 
 struct Wounded {
     entity: EntityRef,
@@ -71,7 +89,7 @@ struct Wounded {
 struct Lying {
     entity: EntityRef,
     level: LevelRef,
-    origin: V3,
+    remains: Remains,
     doll: Ragdoll,
     phase: Phase,
     /// Ticks since it settled, then since it began to sink.
@@ -84,6 +102,10 @@ struct World {
     wounded: HashMap<u32, Wounded>,
     lying: Vec<Lying>,
     waiting: Vec<NotedHit>,
+    /// When each player last struck a body.
+    struck: HashMap<u128, u64>,
+    /// Arrows and the bodies they went through already.
+    pierced: VecDeque<(u32, u32)>,
 }
 #[derive(Default)]
 struct Noted {
@@ -91,6 +113,13 @@ struct Noted {
     deaths: Vec<NotedDeath>,
     impacts: HashMap<u32, Impact>,
     joined: Vec<u32>,
+    strikes: Vec<u128>,
+    rounds: Vec<Round>,
+    blasts: Vec<Blast>,
+    /// The blast about to go off, whose radius only its start tells.
+    fuse: Option<(V3, f64)>,
+    /// Where a gun mod's round met whom.
+    shot: HashMap<u32, Impact>,
 }
 
 #[derive(Default)]
@@ -141,6 +170,41 @@ impl Server {
         }
     }
 
+    /// A player struck at a body on the ground.
+    pub fn strike(&self, player: u128) {
+        let mut noted = lock(&self.noted);
+        if noted.strikes.len() < QUEUE && !noted.strikes.contains(&player) {
+            noted.strikes.push(player);
+        }
+    }
+    pub fn fuse(&self, at: V3, radius: f64) {
+        lock(&self.noted).fuse = Some((at, radius));
+    }
+    pub fn blast(&self, dimension: &str, at: V3) {
+        let mut noted = lock(&self.noted);
+        let radius = noted.fuse.take().filter(|f| len(sub(f.0, at)) < 0.01);
+        if noted.blasts.len() < QUEUE {
+            noted.blasts.push(Blast {
+                dimension: dimension.to_owned(),
+                at,
+                radius: radius.map_or(4.0, |f| f.1),
+            });
+        }
+    }
+    fn round(&self, round: Round) {
+        let mut noted = lock(&self.noted);
+        if noted.rounds.len() < QUEUE && finite(round.from) && finite(round.to) {
+            noted.rounds.push(round);
+        }
+    }
+    fn shot(&self, victim: u32, at: V3, vel: V3) {
+        let mut noted = lock(&self.noted);
+        if noted.shot.len() < QUEUE && finite(at) && finite(vel) {
+            let kind = String::new();
+            noted.shot.insert(victim, Impact { at, vel, kind });
+        }
+    }
+
     pub fn hurt(&self, level: &mut dyn LevelRandomHost, e: &LivingDamagePostEvent<'_>) {
         let damage = e.container.health_damage();
         let HurtSource {
@@ -165,7 +229,9 @@ impl Server {
             return;
         }
         let direct = direct.max(0) as u32;
-        let impact = noted.impacts.get(&direct).cloned();
+        // Kept for this tick: one round may hurt twice, past the armour and against it.
+        let shot = noted.shot.get(&(e.entity as u32)).cloned();
+        let impact = noted.impacts.get(&direct).cloned().or(shot);
         noted.hits.push(NotedHit {
             entity: e.entity as u32,
             kind: e.kind.to_owned(),
@@ -211,6 +277,12 @@ impl Server {
         for death in noted.deaths {
             world.death(host, &config, &death);
         }
+        if config.cut_bodies {
+            world.strikes(host, &config, noted.strikes);
+            world.rounds(host, &config, &noted.rounds);
+            world.arrows(host, &config);
+            world.blasts(host, &config, &noted.blasts);
+        }
         world.move_remains(host, &config);
         if world.tick.is_multiple_of(HEAL_EVERY) {
             world.heal(host, &config);
@@ -234,16 +306,15 @@ fn stand(host: &dyn ServerHost, e: EntityRef, species: usize) -> Stand {
         .living(e)
         .and_then(|l| l.attribute_value(host, "minecraft:scale"))
         .unwrap_or(1.0);
+    let grown = if baby(host, e) { 0.5 } else { 1.0 };
     Stand {
         yaw: f64::from(e.body_yaw(host).unwrap_or_default()),
-        scale: SPECIES[species].scale * scale.clamp(0.06, 16.0),
+        scale: SPECIES[species].scale * scale.clamp(0.06, 16.0) * grown,
         vel: mul(e.velocity(host).unwrap_or_default(), 20.0),
     }
 }
-/// A body the voxel model fits: a known species, and grown up (a baby has a model of its own).
-fn species_of(host: &dyn ServerHost, e: EntityRef, kind: &str) -> Option<usize> {
-    let grown = host.living(e)?.baby(host) != Some(true);
-    species_index(kind).filter(|_| grown)
+fn baby(host: &dyn ServerHost, e: EntityRef) -> bool {
+    host.living(e).and_then(|l| l.baby(host)) == Some(true)
 }
 
 /// A hit's line through the world.
@@ -329,7 +400,7 @@ impl World {
         let Some(kind) = e.kind(host).map(|k| k.id(host)) else {
             return;
         };
-        let Some(species) = species_of(host, e, &kind) else {
+        let Some(species) = species_index(&kind) else {
             return;
         };
         let at = holder(host, e);
@@ -428,7 +499,7 @@ impl World {
             kind: hit.kind.clone(),
             hostile: monster,
         };
-        let Some(species) = species_of(host, e, &hit.kind) else {
+        let Some(species) = species_index(&hit.kind) else {
             // No voxel body: it bleeds where it was hit, and that is all.
             if let Some(i) = &hit.impact {
                 (splash.x, splash.y, splash.z) = (i.at[0], i.at[1], i.at[2]);
@@ -437,6 +508,8 @@ impl World {
             return None;
         };
         let stand = stand(host, e, species);
+        // While it lives the game draws it whole, so nothing of it may come off yet.
+        let whole = SPECIES[species].loose || baby(host, e);
         let w = self.wounded.entry(hit.entity).or_insert_with(|| {
             let layout = Layout::of(species, config.voxel_size);
             Wounded {
@@ -449,7 +522,16 @@ impl World {
             }
         });
         let outcome = w.carve(
-            &stand, feet, &line, wound, ratio, seed, lethal, config, budget,
+            &stand,
+            feet,
+            &line,
+            wound,
+            ratio,
+            seed,
+            lethal,
+            config.dismember && (lethal || !whole),
+            config,
+            budget,
         );
         w.health = health.unwrap_or(0.0);
         let Some(outcome) = outcome else {
@@ -498,6 +580,8 @@ impl World {
             layout,
             victim: 0,
             skin: skin(host, of),
+            coat: coat_of(host, of),
+            baby: baby(host, of),
             hostile: hostile(host, of),
             origin: feet,
             stand,
@@ -529,7 +613,7 @@ impl World {
         {
             return;
         }
-        let Some(species) = species_of(host, e, &death.kind) else {
+        let Some(species) = species_index(&death.kind) else {
             return;
         };
         let (Some(level), Some(feet)) = (e.level(host), e.position(host)) else {
@@ -558,6 +642,8 @@ impl World {
             layout,
             victim: death.entity,
             skin: skin(host, e),
+            coat: coat_of(host, e),
+            baby: baby(host, e),
             hostile: monster,
             origin: feet,
             stand,
@@ -608,11 +694,195 @@ impl World {
         self.lying.push(Lying {
             entity,
             level,
-            origin: at,
+            remains,
             doll,
             phase: Phase::Moving,
             age: 0,
         });
+    }
+
+    /// Carves the body or chunk a line meets first. Returns whether it met one.
+    fn meet_lying(
+        &mut self,
+        host: &mut dyn ServerHost,
+        config: &Config,
+        level: LevelRef,
+        blow: &Blow,
+        only: Option<u32>,
+    ) -> bool {
+        let first = self
+            .lying
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.level == level && l.phase != Phase::Sinking)
+            .filter(|(_, l)| only.is_none_or(|id| l.entity.id() == id))
+            .filter_map(|(i, l)| {
+                let from = sub(blow.from, l.remains.origin);
+                Some((l.body().meet(from, blow.dir, blow.reach)?.0, i))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, i)) = first else { return false };
+        if !self.lying[i].cut(host, config, blow) {
+            // Nothing is left of it.
+            let gone = self.lying.remove(i);
+            gone.entity.discard(host);
+        }
+        true
+    }
+    fn strikes(&mut self, host: &mut dyn ServerHost, config: &Config, players: Vec<u128>) {
+        let now = self.tick;
+        self.struck.retain(|_, at| now - *at < STRIKE_EVERY);
+        for uuid in players {
+            let Some(player) = host.player(uuid) else {
+                continue;
+            };
+            let e = player.entity();
+            if self.struck.contains_key(&uuid) || player.is_spectator(host) == Some(true) {
+                continue;
+            }
+            let (Some(level), Some(eye), Some(dir)) =
+                (e.level(host), e.eye_position(host), e.view_vector(host))
+            else {
+                continue;
+            };
+            let Some(living) = host.living(e) else {
+                continue;
+            };
+            let read = |name: &str| living.attribute_value(host, name);
+            let reach = read("minecraft:entity_interaction_range").unwrap_or(3.0);
+            let damage = read("minecraft:attack_damage").unwrap_or(1.0);
+            let weapon = living.hand_item(host, Hand::Main);
+            let weapon = weapon.map(|w| w.item().id(host)).unwrap_or_default();
+            let wound = config.hits.classify(&HitInfo {
+                damage_type: "minecraft:player_attack",
+                weapon: &weapon,
+                direct_kind: "",
+                has_attacker: true,
+                has_direct: true,
+                damage: damage as f32,
+            });
+            let reach = open_way(host, level, eye, dir, reach + 0.5);
+            let blow = Blow {
+                wound,
+                from: eye,
+                dir,
+                reach,
+                // A body doesn't defend itself: a blow goes deeper than into a living one.
+                ratio: (damage / HEALTH * 1.5 + 0.1) * config.severity,
+                seed: now.wrapping_mul(0x9E37_79B9) ^ uuid as u64,
+                dismember: config.dismember,
+            };
+            if self.meet_lying(host, config, level, &blow, None) {
+                self.struck.insert(uuid, now);
+            }
+        }
+    }
+    fn rounds(&mut self, host: &mut dyn ServerHost, config: &Config, rounds: &[Round]) {
+        if self.lying.is_empty() {
+            return;
+        }
+        for (n, r) in rounds.iter().enumerate() {
+            let Some(level) = host.level(&r.dimension) else {
+                continue;
+            };
+            let way = sub(r.to, r.from);
+            let blow = Blow {
+                wound: crate::damage::round(r.damage as f32),
+                from: r.from,
+                dir: norm_or(way, [0.0, -1.0, 0.0]),
+                reach: len(way),
+                ratio: (r.damage / HEALTH).min(1.5) * config.severity,
+                seed: self.tick.wrapping_mul(0x9E37_79B9) ^ n as u64,
+                dismember: config.dismember,
+            };
+            self.meet_lying(host, config, level, &blow, None);
+        }
+    }
+    /// Arrows fly through bodies: the game knows nothing of these.
+    fn arrows(&mut self, host: &mut dyn ServerHost, config: &Config) {
+        let mut hits = Vec::new();
+        for l in self.lying.iter().filter(|l| l.phase != Phase::Sinking) {
+            let r = l.doll.reach();
+            let o = l.remains.origin;
+            let low = std::array::from_fn(|a| r[a] + o[a] - 3.0);
+            let high = std::array::from_fn(|a| r[a + 3] + o[a] + 3.0);
+            for e in l.level.entities_in(host, low, high).unwrap_or_default() {
+                let kind = e.kind(host).map(|k| k.id(host)).unwrap_or_default();
+                if !(kind.ends_with("arrow") || kind.ends_with("trident")) {
+                    continue;
+                }
+                let pair = (e.id(), l.entity.id());
+                let vel = e.velocity(host).unwrap_or_default();
+                if len(vel) < 0.3 || self.pierced.contains(&pair) {
+                    continue;
+                }
+                if let Some(at) = e.position(host) {
+                    hits.push((pair, l.level, at, vel, kind));
+                }
+            }
+        }
+        for (pair, level, at, vel, kind) in hits {
+            let speed = len(vel);
+            // Vanilla's arrow does two hearts for every block a tick.
+            let damage = 2.0 * speed;
+            let wound = config.hits.classify(&HitInfo {
+                damage_type: "minecraft:arrow",
+                weapon: "",
+                direct_kind: &kind,
+                has_attacker: true,
+                has_direct: true,
+                damage: damage as f32,
+            });
+            let dir = mul(vel, 1.0 / speed);
+            let blow = Blow {
+                wound,
+                from: sub(at, mul(dir, speed)),
+                dir,
+                reach: speed * 2.0,
+                ratio: damage / HEALTH * config.severity,
+                seed: self.tick ^ u64::from(pair.0) << 20,
+                dismember: config.dismember,
+            };
+            if self.meet_lying(host, config, level, &blow, Some(pair.1)) {
+                self.pierced.push_back(pair);
+                if self.pierced.len() > 64 {
+                    self.pierced.pop_front();
+                }
+            }
+        }
+    }
+    fn blasts(&mut self, host: &mut dyn ServerHost, config: &Config, blasts: &[Blast]) {
+        for b in blasts {
+            let Some(level) = host.level(&b.dimension) else {
+                continue;
+            };
+            let near: Vec<(u32, V3)> = self
+                .lying
+                .iter()
+                .filter(|l| l.level == level)
+                .filter_map(|l| Some((l.entity.id(), l.place()?)))
+                .filter(|(_, at)| len(sub(*at, b.at)) < b.radius * 2.0)
+                .collect();
+            for (id, at) in near {
+                let way = sub(at, b.at);
+                let far = len(way);
+                let dir = norm_or(way, [0.0, 1.0, 0.0]);
+                // What stands between shields it, as it does the living.
+                if open_way(host, level, b.at, dir, far) + 0.6 < far {
+                    continue;
+                }
+                let blow = Blow {
+                    wound: Wound::new(Class::Blast),
+                    from: b.at,
+                    dir,
+                    reach: far + 1.5,
+                    ratio: (1.0 - far / (b.radius * 2.0)) * 1.4 * config.severity,
+                    seed: self.tick ^ u64::from(id) << 24,
+                    dismember: config.dismember,
+                };
+                self.meet_lying(host, config, level, &blow, Some(id));
+            }
+        }
     }
 
     fn move_remains(&mut self, host: &mut dyn ServerHost, config: &Config) {
@@ -624,7 +894,7 @@ impl World {
             l.age += 1;
             match l.phase {
                 Phase::Moving => {
-                    if !step(host, l.level, l.origin, &mut l.doll) {
+                    if !step(host, l.level, l.remains.origin, &mut l.doll) {
                         // The ground isn't loaded: wait for it.
                         l.age = 0;
                     }
@@ -726,13 +996,131 @@ pub fn step(host: &dyn mod_api::Host, level: LevelRef, origin: V3, doll: &mut Ra
     true
 }
 
+/// How far a line of length `reach` gets before a block stops it.
+fn open_way(host: &dyn ServerHost, level: LevelRef, from: V3, dir: V3, reach: f64) -> f64 {
+    let to = add(from, mul(dir, reach));
+    level
+        .clip(host, from, to, ClipBlock::Collider, ClipFluid::None)
+        .filter(|h| !h.miss)
+        .map_or(reach, |h| len(sub(h.location, from)))
+}
+fn coat_of(host: &mut dyn ServerHost, e: EntityRef) -> Option<String> {
+    let kind = e.kind(host)?.id(host);
+    coat(&kind, &e.nbt(host)?)
+}
+
+/// What a gun mod tells of its rounds, which are no entities the game could tell of. A mod that
+/// shoots declares the same trait, asks for `voxel_gore:rounds`, and does without when it isn't
+/// there.
+#[mod_api::extension]
+pub trait Rounds: Send + Sync {
+    /// A round flew this way in this tick, open air from end to end, and would do `damage`.
+    fn flew(
+        &self,
+        host: &mut dyn ServerHost,
+        dimension: &str,
+        from: [f64; 3],
+        to: [f64; 3],
+        damage: f64,
+    );
+    /// A round is about to hurt `victim`: where it meets them, and how it flies.
+    fn meets(&self, host: &mut dyn ServerHost, victim: u32, at: [f64; 3], velocity: [f64; 3]);
+    /// Something of the gun mod's own went off here, which the game's explosions don't tell of.
+    fn burst(&self, host: &mut dyn ServerHost, dimension: &str, at: [f64; 3], radius: f64);
+}
+pub const ROUNDS: ServiceKey<dyn Rounds> = ServiceKey::new("voxel_gore:rounds");
+pub struct Told(pub Arc<Server>);
+impl Rounds for Told {
+    fn flew(&self, _: &mut dyn ServerHost, dimension: &str, from: V3, to: V3, damage: f64) {
+        self.0.round(Round {
+            dimension: dimension.to_owned(),
+            from,
+            to,
+            damage,
+        });
+    }
+    fn meets(&self, _: &mut dyn ServerHost, victim: u32, at: V3, velocity: V3) {
+        self.0.shot(victim, at, velocity);
+    }
+    fn burst(&self, _: &mut dyn ServerHost, dimension: &str, at: V3, radius: f64) {
+        if finite(at) && radius.is_finite() {
+            self.0.fuse(at, radius.clamp(0.5, 32.0));
+            self.0.blast(dimension, at);
+        }
+    }
+}
+
 impl Lying {
+    fn body(&self) -> Body<'_> {
+        Body {
+            layout: self.remains.layout,
+            stand: &self.remains.stand,
+            parts: &self.remains.parts,
+            doll: &self.doll,
+        }
+    }
+    fn place(&self) -> Option<V3> {
+        let first = self.doll.bodies.first()?;
+        Some(add(self.remains.origin, first.pose.p))
+    }
+    /// Takes a blow. False when nothing is left of it after.
+    fn cut(&mut self, host: &mut dyn ServerHost, config: &Config, blow: &Blow) -> bool {
+        let origin = self.remains.origin;
+        let here = Blow {
+            from: sub(blow.from, origin),
+            ..*blow
+        };
+        let Some(out) = cut(&self.body(), &here) else {
+            return true;
+        };
+        let more = out.parts.pieces.len() > self.remains.parts.pieces.len();
+        let (layout, stand) = (self.remains.layout, self.remains.stand);
+        self.doll = self.doll.recut(layout, &out.parts, &stand, &out.from);
+        self.remains.parts = out.parts;
+        let kind = SPECIES[layout.species].kind;
+        let at = add(origin, out.at);
+        let splash = Splash {
+            x: at[0],
+            y: at[1],
+            z: at[2],
+            dx: blow.dir[0] as f32,
+            dy: blow.dir[1] as f32,
+            dz: blow.dir[2] as f32,
+            // The dead don't spray as the living do.
+            ratio: (blow.ratio * 0.5).min(4.0) as f32,
+            class: blow.wound.class as u8,
+            kind: kind.to_owned(),
+            hostile: self.remains.hostile,
+        };
+        tell(host, self.level, &splash);
+        if more {
+            let sound = "minecraft:entity.turtle.egg_break";
+            let to = SoundSource::Neutral;
+            self.level.play_sound(host, sound, at, to, 0.8, 0.6);
+        }
+        if self.remains.parts.pieces.is_empty() {
+            return false;
+        }
+        let push = blow.wound.impulse * config.impulse * blow.ratio.clamp(0.15, 1.2);
+        if blow.wound.class == Class::Blast {
+            self.doll
+                .strike(out.at, add(mul(blow.dir, push * 0.7), [0.0, 2.0, 0.0]), 5.0);
+        } else {
+            let lift = add(mul(blow.dir, push * 0.6), [0.0, 0.5, 0.0]);
+            self.doll.nudge(out.at, lift);
+        }
+        (self.phase, self.age) = (Phase::Moving, 0);
+        let holder = Holder::Entity(self.entity.id());
+        let _ = REMAINS.set(host, holder, self.remains.encode());
+        self.tell(host);
+        true
+    }
     fn tell(&self, host: &mut dyn ServerHost) {
         let frame = Motion::of(self.phase, &self.doll).encode();
         let _ = MOTION.set(host, Holder::Entity(self.entity.id()), frame);
         // The entity goes with its pieces, so it is tracked, lit and culled where they are.
         if let Some(b) = self.doll.bodies.first() {
-            let at = add(self.origin, b.pose.p);
+            let at = add(self.remains.origin, b.pose.p);
             self.entity.teleport_to(host, at, None);
         }
     }
@@ -749,6 +1137,7 @@ impl Wounded {
         ratio: f64,
         seed: u64,
         lethal: bool,
+        dismember: bool,
         config: &Config,
         budget: usize,
     ) -> Option<Outcome> {
@@ -769,7 +1158,7 @@ impl Wounded {
             lethal,
         };
         let limits = Limits {
-            dismember: config.dismember,
+            dismember,
             hang_chance: config.hang_chance,
             max_voxels: budget.max(64),
         };
@@ -913,6 +1302,40 @@ mod tests {
         let world = lock(&server.world);
         assert!(world.wounded.is_empty() && world.lying.is_empty() && world.waiting.is_empty());
         assert_eq!(world.tick, 12);
+    }
+    #[test]
+    fn a_gun_mod_is_heard_through_the_service() {
+        use mod_api::testing::{FakeHost, with_mods};
+        struct Gore(Arc<Server>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Gore {
+            fn register(
+                &self,
+                r: &mut dyn mod_api::Registrar,
+                _: &mod_api::RegistrationContext,
+            ) {
+                let server = self.0.clone();
+                r.declare_service(&ROUNDS);
+                r.provide_service(&ROUNDS, move || Box::new(Told(server.clone())));
+            }
+        }
+        let server = Arc::new(Server::default());
+        let told = Told(server.clone());
+        let mods = vec![mod_api::ModEntry::new(
+            "voxel_gore",
+            Box::new(Gore(server.clone())),
+        )];
+        with_mods(mods.into(), || {
+            let mut host = FakeHost::new();
+            told.flew(&mut host, "minecraft:overworld", [0.0; 3], [9.0, 0.0, 0.0], 8.0);
+            told.meets(&mut host, 5, [1.0; 3], [10.0, 0.0, 0.0]);
+            told.meets(&mut host, 5, [f64::NAN; 3], [10.0, 0.0, 0.0]);
+            told.burst(&mut host, "minecraft:overworld", [2.0; 3], 3.0);
+        });
+        let noted = lock(&server.noted);
+        assert_eq!((noted.rounds.len(), noted.shot.len()), (1, 1));
+        assert_eq!(noted.shot[&5].at, [1.0; 3]);
+        assert_eq!(noted.blasts[0].radius, 3.0);
     }
     #[test]
     fn a_config_is_taken_and_its_mistakes_named() {

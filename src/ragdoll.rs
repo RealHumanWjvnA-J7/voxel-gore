@@ -141,7 +141,7 @@ fn split(n: usize, piece: &Bits, far: impl Fn(usize) -> bool) -> [Bits; 2] {
         .for_each(|i| out[usize::from(far(i))].set(i, true));
     out
 }
-fn distance(layout: &Layout, f: &Fragment, to: V3) -> f64 {
+pub fn distance(layout: &Layout, f: &Fragment, to: V3) -> f64 {
     let p = &layout.parts[usize::from(f.part)];
     let to = p.def.rest().unapply(to);
     f.keep
@@ -329,6 +329,23 @@ impl Ragdoll {
         }
     }
 
+    /// The ragdoll of `parts`, cut from this one's pieces: `from` tells which of these each new
+    /// piece was part of. They lie where they lay, and move as they moved.
+    pub fn recut(&self, layout: &Layout, parts: &Assembly, stand: &Stand, from: &[usize]) -> Self {
+        let texel = stand.scale / 16.0;
+        let mut new = Self::new(layout, parts, stand);
+        for (b, old) in new.bodies.iter_mut().zip(from.iter().map(|&i| &self.bodies[i])) {
+            b.pose = Pose {
+                p: old.pose.apply(mul(sub(b.com, old.com), texel)),
+                q: old.pose.q,
+            };
+            (b.before, b.mark) = (b.pose, b.pose);
+            (b.vel, b.spin) = (old.vel, old.spin);
+        }
+        new.float = self.float;
+        new
+    }
+
     /// The blow: `impulse` (a change of speed, blocks a second) at `at`. Pieces near it take the
     /// most, and all of them some, so the body goes with it.
     pub fn strike(&mut self, at: V3, impulse: V3, burst: f64) {
@@ -341,6 +358,20 @@ impl Ragdoll {
             b.vel = add(b.vel, mul(out, burst / (1.0 + len(r))));
             let twist = cross(r, impulse);
             b.spin = add(b.spin, mul(twist, 1.5 * share));
+        }
+    }
+
+    /// The piece `i`'s own box, from its centre of mass, in blocks.
+    pub fn hull(&self, i: usize) -> (V3, V3) {
+        (self.bodies[i].lo, self.bodies[i].hi)
+    }
+    /// Pushes only what is near `at`: the rest of a lying body stays put.
+    pub fn nudge(&mut self, at: V3, impulse: V3) {
+        for b in &mut self.bodies {
+            let r = sub(at, b.pose.p);
+            let share = 1.0 / (1.0 + (len(r) * 3.0).powi(2));
+            b.vel = add(b.vel, mul(impulse, share));
+            b.spin = add(b.spin, mul(cross(r, impulse), share));
         }
     }
 
@@ -373,7 +404,7 @@ impl Ragdoll {
             .iter()
             .all(|b| len(b.vel) < 1.5 && len(b.spin) < 10.0);
         let soothe = if slow && self.touched {
-            12.0 + f64::from(self.ticks) * 0.4
+            12.0 + f64::from(self.ticks) * 0.4 + f64::from(self.ticks.saturating_sub(60)) * 1.5
         } else {
             0.0
         };
@@ -401,8 +432,8 @@ impl Ragdoll {
                 } else {
                     (0.15 + soothe * 0.5, 0.8 + soothe)
                 };
-                b.vel = limit(mul(b.vel, 1.0 - drag * h), MAX_SPEED);
-                b.spin = limit(mul(b.spin, 1.0 - spin_drag * h), MAX_SPIN);
+                b.vel = limit(mul(b.vel, (1.0 - drag * h).max(0.0)), MAX_SPEED);
+                b.spin = limit(mul(b.spin, (1.0 - spin_drag * h).max(0.0)), MAX_SPIN);
                 b.pose.p = add(b.pose.p, mul(b.vel, h));
                 b.pose.q = b.pose.q.nudged(mul(b.spin, h));
             }

@@ -16,11 +16,13 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   wider, blasts tear craters.
 - **Dismemberment.** Cut a limb's bone and it hangs. Hit it again and it comes off as a thing of its own. A killing
   blow can cut the trunk or head apart.
-- **Blood.** Hits burst. Then the wound itself sprays in beats, weakens to a trickle, and an open stump keeps
-  dripping. Drops fall, streak, stain what they land on, and run down walls.
+- **Blood** is a fluid. Drops have a size, weight and air drag, splash when they land hard, and leave stains stretched
+  along their way. What lands keeps its volume: it gathers in pools, spreads until it is thin, runs down walls, drips
+  from edges and ceilings, and dries brown. Rain under open sky and water wash it away.
+- **The dead can be cut up.** Blades, arrows, bullets and blasts go on carving bodies on the ground, and take pieces off.
 - **Blasts** tear craters and limbs off. A deadly one leaves a body in pieces.
 - **Ragdolls.** Up to 24 rigid pieces on ball joints with limits, thrown by the killing blow. They fall, bounce,
-  float, settle, lie in a pool of blood, and sink away.
+  float, settle, bleed out, and sink away.
 - **Consequences.** Lost legs slow you, and a player without legs crawls. Losing the main arm drops what it held and
   halves attack damage. Wounds close as health comes back.
 - **Two sets of options.** The server decides what happens. Each player decides what they see.
@@ -30,8 +32,15 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 | Players and like them | players (wide and slim), zombie, husk, drowned, zombified piglin, piglin, piglin brute, skeleton, stray, bogged, wither skeleton, enderman |
 | Others | villager, wandering trader, witch, pig, cow, mooshroom, sheep, chicken, creeper, iron golem |
 
-Every other creature, every baby and every mod's creature bleeds when hit and otherwise dies as usual. So does a
-creature whose model a resource pack reshapes: its wounds aren't drawn, and the console says so.
+| Bodies once dead | |
+|---|---|
+| Animals | horse, donkey, mule, skeleton and zombie horse, llama, trader llama, camel, camel husk, goat, wolf, fox, cat, ocelot, rabbit, polar bear, panda, turtle, armadillo |
+| Monsters | hoglin, zoglin, zombie villager, frostbite, parched, pillager, vindicator, evoker, illusioner |
+| Babies | of every creature in both tables, at half size |
+
+These bleed while they live, and their wounds, lost limbs and ragdoll show when they die. Their shapes are close to the
+game's, not exact. Every other creature, and every mod's, bleeds when hit and otherwise dies as usual. So does a
+creature of the first table whose model a resource pack reshapes, and the console says so.
 
 ## Install
 
@@ -62,7 +71,7 @@ keeps the preset's value and is named in the console.
 | `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
 
 Not set by the preset: `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
-`arm_loss_drops_item`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
+`arm_loss_drops_item`, `mutilate_bodies`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
 
 ## Each player's looks
 
@@ -71,7 +80,7 @@ Not set by the preset: `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_
 | Setting | Off | Low | **Medium** | High | Extreme |
 |---|---|---|---|---|---|
 | Blood drops for a hit worth full health | 0 | 25 | **70** | 130 | 260 |
-| Most drops in the air, and most stains | 0 | 200 | **500** | 900 | 1600 |
+| Most drops in the air; six texels of stain for each | 0 | 200 | **500** | 900 | 1600 |
 | Droplet size | 0 | 0.8 | **1** | 1.15 | 1.4 |
 | Pools and stains | no | no | **yes** | yes | yes |
 | Wounds, ragdolls | no | yes | **yes** | yes | yes |
@@ -80,7 +89,7 @@ Not set by the preset: `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_
 | Draw distance, blocks | 0 | 32 | **48** | 64 | 96 |
 
 Over the preset: blood colour (natural, red, green, blue, black, white, or your own), multipliers for amount and
-size, on or off for pools, wounds, dismemberment and ragdolls, who shows gore (players, passive, hostile, bosses),
+size, on or off for stains and pools, for rain and water washing them away, for wounds, dismemberment and ragdolls, who shows gore (players, passive, hostile, bosses),
 and the two limits. With ragdolls off you see the usual death.
 
 ## Guns
@@ -94,11 +103,15 @@ Any gun mod works to some degree, in this order:
 
 | TaCZ port | Its hits are known by | Checked |
 |---|---|---|
-| [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) | `tacz:bullet*`, or `minecraft:arrow` / `minecraft:indirect_magic` with no direct entity and a `tacz:` gun in hand | Read in its source. 0.1.1 is pinned to Horizon `c666da0`; it needs repinning to `66610a2` to run beside this mod |
+| [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) | `tacz:bullet*`, or `minecraft:arrow` / `minecraft:indirect_magic` with no direct entity and a `tacz:` gun in hand | Read in its source. 0.1.1 is pinned to Horizon `c666da0`; the copy named below runs beside this mod |
 | [Mathieumk2/tacz-horizon](https://github.com/Mathieumk2/tacz-horizon) | `armes:balle`, `armes:explosion` | Read in its source |
 | [dorfandiysoftware-glitch/TACZ-for-Horizon](https://github.com/dorfandiysoftware-glitch/TACZ-for-Horizon) | `minecraft:arrow` with no direct entity | Read in its source |
 
-None was run together with this mod. **Inferred, not read from the gun:** calibre comes from the damage dealt (5 is
+[RealHumanWjvnA-J7/tacz-horizon](https://github.com/RealHumanWjvnA-J7/tacz-horizon) 0.2.0 and later tells this mod
+where each round goes, so its hits are exact, and its rounds and rockets cut up bodies on the ground. Any mod can do the
+same: declare the trait `Rounds` as in `src/server.rs` and ask for the service `voxel_gore:rounds`.
+
+For the others: **inferred, not read from the gun:** calibre comes from the damage dealt (5 is
 about a pistol, 9 a rifle, over 20 a heavy rifle), and the place from where the shooter looks as the hit lands, so
 a slow bullet at a moving shooter can mark the wrong spot.
 
@@ -113,8 +126,8 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **A lost arm** drops its item once. The API can't stop a player from selecting another.
 - **Pieces** don't collide with each other or with entities. `simple` has no joints, and doesn't pretend to.
 - **Armour** goes with a lost limb as a whole slot: losing one arm hides the chestplate.
-- **Looks.** A wounded part loses the skin's outer layer. Wounded pigs, cows and chickens show the temperate
-  texture; villagers, sheep and the undead lose overlays such as clothes and wool on that part.
+- **Looks.** A wounded part loses the skin's outer layer. Wounded living pigs, cows and chickens show the
+  temperate texture (dead ones their own); villagers, sheep and the undead lose overlays such as clothes and wool on that part.
 - **Resource packs with their own mob models** (Fresh Animations and the like, `.jem` files) keep their head, eyes and
   all, so on a living creature head wounds are painted on it rather than cut into it.
 - **Voxel size 2** has no visible bone in limbs, and so no hanging limbs.

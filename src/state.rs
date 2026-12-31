@@ -55,6 +55,12 @@ pub struct Splash {
     pub hostile: bool,
 }
 
+/// A player struck at a body on the ground. The server looks for itself what they hit.
+#[derive(Clone, Debug, PartialEq, PayloadCodec)]
+pub struct Strike {
+    pub body: i32,
+}
+
 /// What a ragdoll or chunk entity is made of, and how it started.
 #[derive(Clone, Debug)]
 pub struct Remains {
@@ -63,6 +69,9 @@ pub struct Remains {
     pub victim: u32,
     /// The player whose skin it wears.
     pub skin: Option<u128>,
+    /// Its own texture where its species has several, such as a cold cow's or a black horse's.
+    pub coat: Option<String>,
+    pub baby: bool,
     pub hostile: bool,
     /// The dead entity's feet: pieces' places are from here.
     pub origin: V3,
@@ -115,14 +124,24 @@ impl Remains {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Out::default();
         let species = &crate::model::SPECIES[self.layout.species];
-        o.u8(1);
+        o.u8(2);
         o.u8(species.kind.len() as u8);
         o.0.extend(species.kind.bytes());
         o.u8(self.layout.vs);
         o.u32(self.victim);
-        o.u8(u8::from(self.skin.is_some()) | u8::from(self.hostile) << 1);
+        let flags = [
+            self.skin.is_some(),
+            self.hostile,
+            self.baby,
+            self.coat.is_some(),
+        ];
+        o.u8((0..4).map(|n| u8::from(flags[n]) << n).sum());
         if let Some(uuid) = self.skin {
             o.0.extend(uuid.to_le_bytes());
+        }
+        if let Some(coat) = &self.coat {
+            o.u8(coat.len().min(255) as u8);
+            o.0.extend(coat.bytes().take(255));
         }
         self.origin.iter().for_each(|v| o.f64(*v));
         o.f32(self.stand.yaw);
@@ -145,7 +164,7 @@ impl Remains {
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut i = In(bytes);
-        if i.u8()? != 1 {
+        if i.u8()? != 2 {
             return None;
         }
         let n = usize::from(i.u8()?);
@@ -160,6 +179,12 @@ impl Remains {
         let flags = i.u8()?;
         let skin = if flags & 1 != 0 {
             Some(u128::from_le_bytes(i.array()?))
+        } else {
+            None
+        };
+        let coat = if flags & 8 != 0 {
+            let n = usize::from(i.u8()?);
+            Some(std::str::from_utf8(take(&mut i.0, n)?).ok()?.to_owned())
         } else {
             None
         };
@@ -196,6 +221,8 @@ impl Remains {
             layout,
             victim,
             skin,
+            coat,
+            baby: flags & 4 != 0,
             hostile: flags & 2 != 0,
             origin,
             stand,
@@ -283,6 +310,8 @@ mod tests {
         Remains {
             layout,
             victim: 77,
+            coat: Some("entity/cow/cow_cold".into()),
+            baby: true,
             skin: Some(u128::MAX - 5),
             hostile: true,
             origin: [1.5, 64.0, -30_000_000.25],
@@ -301,6 +330,7 @@ mod tests {
         let got = Remains::decode(&bytes).unwrap();
         assert_eq!(got.parts, r.parts);
         assert_eq!((got.victim, got.skin, got.hostile), (77, r.skin, true));
+        assert_eq!((got.coat, got.baby), (r.coat, true));
         assert_eq!(got.origin, r.origin);
         assert_eq!(got.stand.scale, 0.9375);
         for cut in 0..bytes.len() {

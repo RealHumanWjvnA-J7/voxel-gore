@@ -44,7 +44,7 @@ pub struct Outcome {
 }
 
 /// Pieces with fewer voxels than this are spray, not chunks.
-const CHUNK_MIN: usize = 6;
+pub const CHUNK_MIN: usize = 6;
 
 /// The first voxel still there along the ray: its part, and where the ray meets it.
 pub fn trace(layout: &Layout, body: &BodyState, from: V3, dir: V3) -> Option<(usize, V3)> {
@@ -126,7 +126,7 @@ pub fn aim(
 }
 
 /// What a wound takes away and what it bruises, around one point.
-enum Shape {
+pub enum Shape {
     /// A flat cut: `n` across the blade, `side` along its edge.
     Slab {
         n: V3,
@@ -147,7 +147,62 @@ enum Shape {
     },
 }
 impl Shape {
-    fn takes(&self, v: V3, dir: V3) -> bool {
+    /// What `w` takes along `dir` at a hit worth `r` of a full health, and how far it bruises.
+    pub fn of(w: &Wound, r: f64, dir: V3, rng: &mut Rng) -> Option<(Self, f64)> {
+        Some(match w.class {
+            Class::Blade => {
+                // The blade comes across, tilted one way or the other.
+                let level = norm_or(cross(dir, any_perp(dir)), [1.0, 0.0, 0.0]);
+                let up = {
+                    let y = [0.0, 1.0, 0.0];
+                    norm_or(sub(y, mul(dir, dot(y, dir))), level)
+                };
+                let (s, c) = (rng.signed() * 0.7).sin_cos();
+                let n = add(mul(up, c), mul(cross(dir, up), s));
+                let cut = Self::Slab {
+                    n,
+                    side: cross(dir, n),
+                    thick: 0.55 * w.width,
+                    depth: (0.8 + 10.0 * r.powf(1.1)) * w.depth,
+                    half: 2.0 + 8.0 * r,
+                };
+                (cut, 0.0)
+            }
+            Class::Pierce => {
+                let hole = Self::Channel {
+                    r0: 0.75 * w.width,
+                    r1: 0.75 * w.width,
+                    grow: 0.0,
+                    depth: (1.0 + 12.0 * r) * w.depth,
+                };
+                (hole, 0.0)
+            }
+            Class::Ballistic => {
+                let r0 = 0.8 * w.width;
+                let hole = Self::Channel {
+                    r0,
+                    r1: r0 * w.exit,
+                    grow: r0 * (w.exit - 1.0) / 6.0,
+                    depth: 10.0 * w.depth,
+                };
+                (hole, 0.0)
+            }
+            Class::Blunt => {
+                let dent = Self::Ball {
+                    r: (0.3 + 2.2 * r) * w.depth,
+                };
+                (dent, (2.0 + 5.0 * r) * w.width)
+            }
+            Class::Blast => {
+                let crater = Self::Ball {
+                    r: (1.3 + 1.7 * r) * w.width,
+                };
+                (crater, 2.5)
+            }
+            Class::None => return None,
+        })
+    }
+    pub fn takes(&self, v: V3, dir: V3) -> bool {
         let along = dot(v, dir);
         match *self {
             Self::Slab {
@@ -195,61 +250,16 @@ pub fn carve(layout: &Layout, body: &mut BodyState, hit: &Hit, limits: &Limits) 
         ..Outcome::default()
     };
     let before = body.clone();
-    let mut bruise = 0.0;
     let mut spots = vec![at];
-    let shape = match w.class {
-        Class::Blade => {
-            // The blade comes across, tilted one way or the other.
-            let level = norm_or(cross(hit.dir, any_perp(hit.dir)), [1.0, 0.0, 0.0]);
-            let up = {
-                let y = [0.0, 1.0, 0.0];
-                norm_or(sub(y, mul(hit.dir, dot(y, hit.dir))), level)
-            };
-            let (s, c) = (rng.signed() * 0.7).sin_cos();
-            let n = add(mul(up, c), mul(cross(hit.dir, up), s));
-            Shape::Slab {
-                n,
-                side: cross(hit.dir, n),
-                thick: 0.55 * w.width,
-                depth: (0.8 + 10.0 * r.powf(1.1)) * w.depth,
-                half: 2.0 + 8.0 * r,
-            }
+    let (shape, bruise) = Shape::of(&w, r, hit.dir, &mut rng)?;
+    if w.class == Class::Blast {
+        // Craters over the side that faces the blast.
+        for _ in 0..(3.0 + 6.0 * r) as usize {
+            let across = mul(rng.dir(), 9.0);
+            let from = add(sub(at, mul(hit.dir, 40.0)), across);
+            spots.extend(trace(layout, body, from, hit.dir).map(|(_, at)| at));
         }
-        Class::Pierce => Shape::Channel {
-            r0: 0.75 * w.width,
-            r1: 0.75 * w.width,
-            grow: 0.0,
-            depth: (1.0 + 12.0 * r) * w.depth,
-        },
-        Class::Ballistic => {
-            let r0 = 0.8 * w.width;
-            Shape::Channel {
-                r0,
-                r1: r0 * w.exit,
-                grow: r0 * (w.exit - 1.0) / 6.0,
-                depth: 10.0 * w.depth,
-            }
-        }
-        Class::Blunt => {
-            bruise = (2.0 + 5.0 * r) * w.width;
-            Shape::Ball {
-                r: (0.3 + 2.2 * r) * w.depth,
-            }
-        }
-        Class::Blast => {
-            // Craters over the side that faces the blast.
-            for _ in 0..(3.0 + 6.0 * r) as usize {
-                let across = mul(rng.dir(), 9.0);
-                let from = add(sub(at, mul(hit.dir, 40.0)), across);
-                spots.extend(trace(layout, body, from, hit.dir).map(|(_, at)| at));
-            }
-            bruise = 2.5;
-            Shape::Ball {
-                r: (1.3 + 1.7 * r) * w.width,
-            }
-        }
-        Class::None => return None,
-    };
+    }
     for (pi, p) in layout.parts.iter().enumerate() {
         let rest = p.def.rest();
         for i in 0..p.len() {

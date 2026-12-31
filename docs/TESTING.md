@@ -49,14 +49,20 @@ Set the same preset in the rules file and the settings page. In each cell, check
 - [ ] `ragdolls = "simple"` gives loose pieces, and `"off"` vanilla's death.
 - [ ] A strong killing cut through the middle leaves two halves.
 - [ ] The pool grows, stays on its block, and goes with the body.
-- [ ] Each creature in the README's table, once. A spider and a baby zombie bleed and die as usual.
+- [ ] Each creature in the README's table, once. A spider bleeds and dies as usual; a baby zombie falls as a small body.
 - [ ] A slim skin and a downloaded skin look right on a wounded player and on their body.
+
+- [ ] Strike a body with a sword: it is cut where you look, the arm swings, and the block behind isn't dug.
+- [ ] Shoot a body with a bow and with a gun, and blow it up. Pieces come off and move.
+- [ ] A cold cow, a black horse and a tame wolf keep their colours as bodies.
 
 ## 4b. Blood
 
 - [ ] A hit bursts where it lands, visibly outside the body.
 - [ ] A deep wound goes on spraying in beats, then drips. The spray leaves the wound as the creature walks and turns.
-- [ ] Drops stain floors and walls, and run down walls. Stains fade after about 45 seconds.
+- [ ] Drops stain floors and walls, and run down walls. They dry brown and fade after about 4 minutes.
+- [ ] A pool spreads and comes to rest, and spills over the edge of a block onto what is below.
+- [ ] Rain takes stains under open sky away in about 10 seconds, and leaves those under a roof. Water takes 3.
 - [ ] Blood at night and in a cave is dark, not glowing.
 - [ ] Skeletons and golems give chips, and leave no stain.
 - [ ] A creature killed by TNT or a creeper is missing chunks, and usually limbs.

@@ -3,11 +3,11 @@
 //! A wounded part is hidden in the game's own model, and its voxels are drawn in its place by an
 //! entity layer. Bodies and chunks are entities whose drawing is replaced; between the server's
 //! key frames the same solver runs here.
-use crate::blood::{Blood, Jet, bright};
+use crate::blood::{Blood, Ground, Jet, Spot, Wet, bright};
 use crate::config::Client as Looks;
 use crate::damage::Class;
 use crate::math::{Pose, Quat, Rng, V3, add, any_perp, cross, len, mul, norm_or, sub};
-use crate::mesh::{Paint, Quad, Skin, build, painted, skin_of};
+use crate::mesh::{Paint, Quad, Skin, build, painted, skin_near, skin_of};
 use crate::model::{
     Category, Gait, PartDef, Role, SPECIES, Species, Tissue, category, species_index,
 };
@@ -15,6 +15,7 @@ use crate::ragdoll::{Ragdoll, Stand};
 use crate::state::{MOTION, Motion, Phase, REMAINS, Remains, SINK_TICKS, Splash, WOUNDS};
 use crate::voxel::{Bits, BodyState, Layout};
 use mod_api::{
+    BiomePrecipitation,
     BlockEntityDrawContext, BlockFace, ClientHost, ClipBlock, ClipFluid, EntityRenderLayer,
     EntityRenderState, EntityRenderer, EquipmentRender, EquipmentRenderPart, EquipmentRenderSlot,
     HiddenParts, Holder, HumanoidPart, Identifier, LightLayer, MobCategory, MobRender, PackType,
@@ -29,8 +30,11 @@ const MESHES_PER_TICK: usize = 6;
 const DROPS_MAX: f64 = 600.0;
 /// The most places a body bleeds from.
 const MOUTHS: usize = 16;
-/// Pool cells to a block.
-const CELLS: f64 = 8.0;
+/// Volume a body lets out where it lies, for each of its voxels, and at most: blood's own measure,
+/// texels of a floor one deep. And the share of what is left that comes in a tick.
+const OWED: f64 = 0.3;
+const OWED_MOST: f64 = 520.0;
+const SEEPS: f64 = 0.012;
 
 /// Where a wound opens: in its part's frame, in texels, and the way out.
 #[derive(Clone, Copy)]
@@ -77,9 +81,10 @@ struct Lying {
     age: u32,
     texture: String,
     meshes: Option<Vec<Vec<Quad>>>,
-    /// Rings of the pool, each the rectangles its growth adds: x0, z0, x1, z1.
-    pool: Vec<Vec<[f64; 4]>>,
-    ground: f64,
+    /// Its make-up as the server sent it, by which a cut one is told.
+    sent: Vec<u8>,
+    /// The blood still in it that the ground will get.
+    owed: f64,
     mouths: Vec<Mouth>,
     pressure: f64,
     shown: bool,
@@ -88,7 +93,7 @@ struct Lying {
 #[derive(Default)]
 struct Scene {
     looks: Option<Looks>,
-    skins: HashMap<(usize, bool), Option<Arc<Skin>>>,
+    skins: HashMap<(usize, bool, bool), Option<Arc<Skin>>>,
     /// Species whose model a resource pack replaces.
     reshaped: HashMap<usize, bool>,
     blood: Blood,
@@ -195,11 +200,13 @@ impl Client {
         let count = (looks.particles * (0.25 + share)).min(DROPS_MAX);
         // Along the blow, and back out of where it went in: a round mostly leaves behind the
         // body, a blade throws blood back and to the sides, a blast all ways.
-        let (ahead, spread, speed) = match Class::from_u8(e.class) {
-            Class::Ballistic => (0.75, 0.3, 0.38),
-            Class::Pierce => (0.2, 0.35, 0.2),
-            Class::Blast => (0.5, 0.85, 0.42),
-            _ => (0.35, 0.6, 0.24),
+        // The harder the blow the finer the drops, as the more energy tears them smaller.
+        let (ahead, spread, speed, size) = match Class::from_u8(e.class) {
+            Class::Ballistic => (0.75, 0.28, 0.62, 0.045),
+            Class::Pierce => (0.2, 0.35, 0.22, 0.065),
+            Class::Blast => (0.5, 0.85, 0.7, 0.055),
+            Class::Blade => (0.35, 0.5, 0.32, 0.07),
+            _ => (0.35, 0.6, 0.24, 0.08),
         };
         let light = brightness(host, at);
         let dust = self.dust.get().copied();
@@ -212,7 +219,7 @@ impl Client {
                 speed,
                 spread,
                 count: (count * share) as usize,
-                size: 0.075 * f64::from(looks.particle_size),
+                size: size * f64::from(looks.particle_size),
                 color: looks.color(tissue),
                 stains: tissue.bleeds(),
             };
@@ -344,7 +351,6 @@ impl Client {
     /// Draws a body or chunk.
     pub fn remains(&self, id: u32, partial: f32, draw: &mut dyn BlockEntityDrawContext) {
         let s = self.scene();
-        let Some(looks) = s.looks else { return };
         let Some(at) = draw.entity_transform().map(|t| t.position_at(partial)) else {
             return;
         };
@@ -370,32 +376,43 @@ impl Client {
                 });
             }
         }
-        if looks.pools && species.tissue.bleeds() && l.phase != Phase::Moving {
-            let color = looks.color(species.tissue);
-            let rings = if l.phase == Phase::Sinking {
-                l.pool.len()
-            } else {
-                1 + l.age as usize / 15
-            };
-            // A little apart, so that pools that cross don't flicker.
-            let y = (from[1] + l.ground + 0.004 + f64::from(id % 8) * 0.0008) as f32;
-            for r in l.pool.iter().take(rings).flatten() {
-                let [x0, z0, x1, z1] = [
-                    r[0] + from[0],
-                    r[1] + from[2],
-                    r[2] + from[0],
-                    r[3] + from[2],
-                ]
-                .map(|v| v as f32);
-                let corners = [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]];
-                draw.quad(
-                    "voxel_gore:entity/fluid",
-                    corners,
-                    [0.0, 0.0, 16.0, 16.0],
-                    color,
-                );
-            }
-        }
+    }
+
+    /// The nearest body or chunk in a player's reach that nothing stands before.
+    pub fn struck(&self, host: &dyn ClientHost) -> Option<u32> {
+        let player = host.local_player()?;
+        let (eye, level) = (player.entity().eye_position(host)?, player.level(host)?);
+        let [yaw, pitch] = player.entity().rotation(host)?.map(|d| f64::from(d).to_radians());
+        let dir = [
+            -yaw.sin() * pitch.cos(),
+            -pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ];
+        let living = host.living(player.entity());
+        let reach = living
+            .and_then(|l| l.attribute_value(host, "minecraft:entity_interaction_range"))
+            .unwrap_or(3.0);
+        let to = add(eye, mul(dir, reach));
+        let wall = level
+            .clip(host, eye, to, ClipBlock::Outline, ClipFluid::None)
+            .filter(|h| !h.miss)
+            .map_or(reach, |h| len(sub(h.location, eye)) + 0.1);
+        let s = self.scene();
+        s.lying
+            .iter()
+            .filter(|(_, l)| l.shown && l.phase != Phase::Sinking)
+            .filter_map(|(id, l)| {
+                let body = crate::cut::Body {
+                    layout: l.remains.layout,
+                    stand: &l.remains.stand,
+                    parts: &l.remains.parts,
+                    doll: &l.doll,
+                };
+                let from = sub(eye, l.remains.origin);
+                Some((body.meet(from, dir, wall)?.0, *id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id)| id)
     }
 }
 
@@ -662,21 +679,33 @@ impl Scene {
         host: &dyn ClientHost,
         species: usize,
         player: Option<u128>,
+        coat: Option<&str>,
+        baby: bool,
     ) -> (String, Option<Arc<Skin>>) {
         let s: &Species = &SPECIES[species];
-        let (mut texture, mut slim) = (s.texture.to_owned(), false);
+        let (mut texture, mut slim) = (coat.unwrap_or(s.texture).to_owned(), false);
+        if baby {
+            texture.push_str("_baby");
+        }
         if let Some(uuid) = player
             && let Some(skins) = host.client_session().client_player_skins()
             && let Some(skin) = skins.entries.iter().find(|e| e.uuid == uuid)
         {
             (texture, slim) = (skin.skin.clone(), skin.slim);
         }
-        let skin = self.skins.entry((species, slim)).or_insert_with(|| {
+        let skin = self.skins.entry((species, slim, baby)).or_insert_with(|| {
             let layer = if slim {
                 "minecraft:player_slim#main"
             } else {
                 s.layer
             };
+            if baby || s.loose {
+                let own = baby.then(|| layer.replace("#main", "_baby#main"));
+                let tree = own
+                    .and_then(|l| host.bake_layer(&l))
+                    .or_else(|| host.bake_layer(layer));
+                return tree.map(|t| Arc::new(skin_near(&t, s.body)));
+            }
             let skin = host.bake_layer(layer).and_then(|t| skin_of(&t, s.body));
             if skin.is_none() {
                 crate::note(&format!(
@@ -740,7 +769,7 @@ impl Scene {
         let Some((layout, state)) = BodyState::decode(species, &bytes) else {
             return true;
         };
-        let (texture, skin) = self.skin(host, species, player);
+        let (texture, skin) = self.skin(host, species, player, None, false);
         if let Some(skin) = skin {
             let reshaped = self.reshaped(host, species);
             let mut w = wounds(layout, &state, species, texture, &skin, reshaped);
@@ -766,16 +795,28 @@ impl Scene {
 
     fn lie(&mut self, host: &mut dyn ClientHost, id: u32) {
         let holder = Holder::Entity(id);
+        let sent = REMAINS.get_existing(host, holder).ok().flatten();
+        let Some(bytes) = sent else { return };
+        if let Some(l) = self.lying.get_mut(&id)
+            && l.sent != bytes
+            && let Some(remains) = Remains::decode(&bytes)
+        {
+            // It was cut. Its poses follow below, in the key frame sent with it.
+            l.doll = Ragdoll::new(remains.layout, &remains.parts, &remains.stand);
+            l.before = l.doll.bodies.iter().map(|b| b.pose).collect();
+            (l.remains, l.sent, l.meshes) = (remains, bytes.clone(), None);
+            l.mouths.clear();
+            l.pressure = 0.0;
+        }
         if let Entry::Vacant(free) = self.lying.entry(id) {
-            let Ok(Some(bytes)) = REMAINS.get_existing(host, holder) else {
-                return;
-            };
             let Some(remains) = Remains::decode(&bytes) else {
                 crate::note(&format!("remains {id} could not be read"));
                 return;
             };
             let doll = Ragdoll::new(remains.layout, &remains.parts, &remains.stand);
             let before = doll.bodies.iter().map(|b| b.pose).collect();
+            let voxels: usize = remains.parts.pieces.iter().map(|p| p.keep.count()).sum();
+            let small = remains.stand.scale.powi(2);
             free.insert(Lying {
                 remains,
                 doll,
@@ -784,8 +825,8 @@ impl Scene {
                 age: 0,
                 texture: String::new(),
                 meshes: None,
-                pool: Vec::new(),
-                ground: 0.0,
+                sent: bytes,
+                owed: (voxels as f64 * OWED * small).min(OWED_MOST),
                 mouths: Vec::new(),
                 pressure: 0.0,
                 shown: false,
@@ -801,19 +842,21 @@ impl Scene {
         if !l.doll.restore(&m.pieces) {
             return;
         }
+        if l.meshes.is_none() {
+            // New here: it has no place before this one to come from.
+            l.before = l.doll.bodies.iter().map(|b| b.pose).collect();
+        }
         l.doll.asleep = m.phase != Phase::Moving;
         if m.phase != l.phase {
             (l.phase, l.age) = (m.phase, 0);
-            if m.phase != Phase::Moving && l.pool.is_empty() {
-                l.spread(host, id);
-            }
         }
     }
 
     fn mesh_lying(&mut self, host: &dyn ClientHost, id: u32) {
         let Some(l) = self.lying.get(&id) else { return };
         let (species, player) = (l.remains.layout.species, l.remains.skin);
-        let (texture, skin) = self.skin(host, species, player);
+        let (coat, baby) = (l.remains.coat.clone(), l.remains.baby);
+        let (texture, skin) = self.skin(host, species, player, coat.as_deref(), baby);
         let Some(l) = self.lying.get_mut(&id) else {
             return;
         };
@@ -834,8 +877,10 @@ impl Scene {
         if l.mouths.is_empty() {
             l.mouths = mouths(meshes.iter().enumerate().map(|(i, q)| (i, q.as_slice())));
             // One already lying when it came into view has bled out.
-            if l.phase == Phase::Moving && !l.mouths.is_empty() {
-                l.pressure = (20.0 + l.mouths.len() as f64 * 5.0).min(90.0);
+            if l.phase == Phase::Moving && l.age < 5 && !l.mouths.is_empty() {
+                // One that is cut again has little left to press it out.
+                let fresh = if l.owed > 0.0 { 1.0 } else { 0.25 };
+                l.pressure = (20.0 + l.mouths.len() as f64 * 5.0).min(90.0) * fresh;
             }
         }
         l.meshes = Some(meshes);
@@ -849,6 +894,7 @@ impl Scene {
         let mut rng = Rng(self.rng);
         self.blood.most = looks.drops;
         let mut jets: Vec<Jet> = Vec::new();
+        let mut seeps: Vec<(V3, f64, u32)> = Vec::new();
         let size = 0.065 * f64::from(looks.particle_size);
         for l in self.lying.values_mut() {
             l.age = l.age.saturating_add(1);
@@ -869,6 +915,23 @@ impl Scene {
                 continue;
             }
             let texel = l.remains.stand.scale / 16.0;
+            // What the heart no longer pushes out, its own weight does, from the lowest wound.
+            if l.phase == Phase::Settled && l.owed > 0.5 && looks.pools {
+                let low = l
+                    .mouths
+                    .iter()
+                    .filter_map(|m| {
+                        let b = l.doll.bodies.get(m.piece)?;
+                        Some(b.pose.apply(mul(sub(m.at, b.com), texel)))
+                    })
+                    .chain(l.doll.bodies.first().map(|b| b.pose.p))
+                    .min_by(|a, b| a[1].total_cmp(&b[1]));
+                if let Some(at) = low {
+                    let out = (l.owed * SEEPS).max(0.4).min(l.owed);
+                    l.owed -= out;
+                    seeps.push((add(l.remains.origin, at), out, looks.color(tissue)));
+                }
+            }
             let bleed = leak(&mut l.pressure, false, looks, &mut rng);
             for (count, speed) in bleed {
                 let Some(m) = pick(&l.mouths, &mut rng) else {
@@ -928,17 +991,62 @@ impl Scene {
             self.blood.jet(&jet, light, &mut rng);
         }
         let Some(level) = level else { return };
-        self.blood.tick(
-            looks.pools,
-            |from, to| {
-                level
-                    .clip(host, from, to, ClipBlock::Collider, ClipFluid::Any)
-                    .filter(|h| !h.miss && !h.inside)
-                    .map(|h| (h.location, way_out(h.face)))
-            },
-            |at| light_at(host, level, at),
-            &mut rng,
-        );
+        let raining = looks.wash && level.weather(host).is_some_and(|(rain, _)| rain > 0.2);
+        let ground = Here {
+            host,
+            level,
+            raining,
+            wash: looks.wash,
+        };
+        for (at, volume, color) in seeps {
+            self.blood.seep(at, volume, color, &ground);
+        }
+        self.blood.tick(looks.pools, &ground, &mut rng);
+    }
+}
+
+/// The client's level, as blood meets it.
+struct Here<'a> {
+    host: &'a dyn ClientHost,
+    level: mod_api::LevelRef,
+    raining: bool,
+    wash: bool,
+}
+impl Ground for Here<'_> {
+    fn meets(&self, from: V3, to: V3) -> Option<(V3, V3)> {
+        self.level
+            .clip(self.host, from, to, ClipBlock::Collider, ClipFluid::None)
+            .filter(|h| !h.miss && !h.inside)
+            .map(|h| (h.location, way_out(h.face)))
+    }
+    fn spot(&self, at: V3, n: V3) -> Spot {
+        let (from, to) = (add(at, mul(n, 0.05)), sub(at, mul(n, 0.05)));
+        let axis = (0..3).find(|&a| n[a].abs() > 0.5).unwrap_or(1);
+        let hit = self
+            .level
+            .clip(self.host, from, to, ClipBlock::Collider, ClipFluid::None);
+        match hit {
+            Some(h) if h.inside => Spot::Blocked,
+            Some(h) if !h.miss => Spot::On(h.location[axis]),
+            _ => Spot::Edge,
+        }
+    }
+    fn light(&self, at: V3) -> f32 {
+        light_at(self.host, self.level, at)
+    }
+    fn wet(&self, at: V3) -> Wet {
+        if !self.wash {
+            return Wet::Dry;
+        }
+        let cell = at.map(|v| v.floor() as i32);
+        let deep = self.level.fluid_height(self.host, cell).unwrap_or(0.0);
+        if at[1] - f64::from(cell[1]) < f64::from(deep) {
+            return Wet::Water;
+        }
+        let falls = self.raining
+            && self.level.can_see_sky(self.host, cell) == Some(true)
+            && self.level.precipitation_at(self.host, cell) == Some(BiomePrecipitation::Rain);
+        if falls { Wet::Rain } else { Wet::Dry }
     }
 }
 
@@ -991,6 +1099,22 @@ fn mouths<'a>(pieces: impl Iterator<Item = (usize, &'a [Quad])>) -> Vec<Mouth> {
     all.into_iter().step_by(step).collect()
 }
 
+/// Places a wounded body bleeds from when its wounds themselves aren't drawn.
+fn open_at(layout: &Layout, state: &BodyState) -> Vec<Mouth> {
+    let mut all = Vec::new();
+    for (piece, (p, s)) in layout.parts.iter().zip(&state.parts).enumerate() {
+        let g = &p.grids[0].def;
+        let mid: V3 = std::array::from_fn(|a| f64::from(g.min[a]) + f64::from(g.size[a]) * 0.5);
+        for i in s.gone.ones().filter(|&i| p.mats[i] == crate::voxel::Mat::Skin) {
+            let at = p.centre(i, layout.vs);
+            let out = norm_or(sub(at, mid), [0.0, -1.0, 0.0]);
+            all.push(Mouth { piece, at, out });
+        }
+    }
+    let step = all.len().div_ceil(MOUTHS).max(1);
+    all.into_iter().step_by(step).collect()
+}
+
 fn wounds(
     layout: &Layout,
     state: &BodyState,
@@ -1015,7 +1139,7 @@ fn wounds(
     for (pi, (p, s)) in layout.parts.iter().zip(&state.parts).enumerate() {
         out.lost
             .push(s.hang.is_none() && !state.works(layout, pi) && !p.def.role.vital());
-        if !s.gone.any() && !s.hurt.any() {
+        if SPECIES[species].loose || !s.gone.any() && !s.hurt.any() {
             continue;
         }
         let mut near = Bits::new(p.len());
@@ -1059,6 +1183,10 @@ fn wounds(
         out.parts.push(m);
     }
     out.mouths = mouths(out.parts.iter().map(|m| (m.part, m.quads.as_slice())));
+    if SPECIES[species].loose {
+        // Nothing of it is drawn anew, but it bleeds from where it was hit.
+        out.mouths = open_at(layout, state);
+    }
     out
 }
 
@@ -1092,103 +1220,6 @@ impl Lying {
         let first = self.doll.bodies.first()?;
         Some(add(self.remains.origin, first.pose.p))
     }
-    /// Works out the pool under the body once it lies: cells of the block tops it lies on, in
-    /// rings that show one after the other.
-    fn spread(&mut self, host: &dyn ClientHost, id: u32) {
-        let Some(level) = host.local_player().and_then(|p| p.level(host)) else {
-            return;
-        };
-        let bodies = &self.doll.bodies;
-        let Some(first) = bodies.first() else { return };
-        let mid = first.pose.p;
-        let origin = self.remains.origin;
-        let voxels: usize = self
-            .remains
-            .parts
-            .pieces
-            .iter()
-            .map(|p| p.keep.count())
-            .sum();
-        let texel = self.remains.stand.scale / 16.0;
-        let most = ((voxels as f64).sqrt() * texel * 0.45).clamp(0.12, 1.4);
-        let around = add(mid, origin);
-        let there = [
-            around[0] - most,
-            around[1] - 1.5,
-            around[2] - most,
-            around[0] + most,
-            around[1] + 0.5,
-            around[2] + most,
-        ];
-        let Some(boxes) = level.collision_boxes(host, there) else {
-            return;
-        };
-        self.pool = pool(&boxes, around, most, u64::from(id), &mut self.ground);
-        self.ground -= origin[1];
-        for r in self.pool.iter_mut().flatten() {
-            *r = [
-                r[0] - origin[0],
-                r[1] - origin[2],
-                r[2] - origin[0],
-                r[3] - origin[2],
-            ];
-        }
-    }
-}
-
-/// The pool's rings around `at` on the highest block top under it, in the boxes' coordinates.
-fn pool(boxes: &[[f64; 6]], at: V3, most: f64, seed: u64, ground: &mut f64) -> Vec<Vec<[f64; 4]>> {
-    let over = |b: &[f64; 6], x: f64, z: f64| x >= b[0] && x < b[3] && z >= b[2] && z < b[5];
-    let top = boxes
-        .iter()
-        .filter(|b| over(b, at[0], at[2]) && b[4] <= at[1] + 0.05)
-        .map(|b| b[4])
-        .fold(f64::NEG_INFINITY, f64::max);
-    if !top.is_finite() {
-        return Vec::new();
-    }
-    *ground = top;
-    let n = (most * CELLS).ceil() as i32;
-    let (cx, cz) = ((at[0] * CELLS).floor(), (at[2] * CELLS).floor());
-    let mut rng = Rng(seed);
-    // A few bulges make the edge uneven.
-    let waves: [f64; 3] = std::array::from_fn(|_| rng.unit() * std::f64::consts::TAU);
-    const RINGS: usize = 6;
-    let mut rings = vec![Vec::new(); RINGS];
-    for j in -n..=n {
-        let mut run: Option<(usize, f64, f64)> = None;
-        let z0 = (cz + f64::from(j)) / CELLS;
-        for i in -n..=n + 1 {
-            let x0 = (cx + f64::from(i)) / CELLS;
-            let (x, z) = (x0 + 0.5 / CELLS, z0 + 0.5 / CELLS);
-            let (dx, dz) = (x - at[0], z - at[2]);
-            let angle = dz.atan2(dx);
-            let edge = 0.8
-                + 0.1 * (angle * 2.0 + waves[0]).sin()
-                + 0.07 * (angle * 3.0 + waves[1]).sin()
-                + 0.05 * (angle * 5.0 + waves[2]).sin();
-            let far = dx.hypot(dz) / (most * edge);
-            let held = far < 1.0
-                && i <= n
-                && boxes
-                    .iter()
-                    .any(|b| over(b, x, z) && (b[4] - top).abs() < 0.01)
-                && !boxes
-                    .iter()
-                    .any(|b| over(b, x, z) && b[1] < top + 0.02 && b[4] > top + 0.02);
-            let ring = held.then(|| ((far * RINGS as f64) as usize).min(RINGS - 1));
-            if let Some((r, start, _)) = run
-                && ring != Some(r)
-            {
-                rings[r].push([start, z0, x0, z0 + 1.0 / CELLS]);
-                run = None;
-            }
-            if let (Some(r), None) = (ring, run) {
-                run = Some((r, x0, x0));
-            }
-        }
-    }
-    rings
 }
 
 #[cfg(test)]
@@ -1196,38 +1227,6 @@ mod tests {
     use super::*;
     use crate::math::dot;
 
-    #[test]
-    fn a_pool_stays_on_its_floor() {
-        // Half a floor, then a drop; and a wall on one side.
-        let boxes = [
-            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            [0.0, 1.0, 0.0, 0.2, 2.0, 1.0],
-        ];
-        let mut ground = 0.0;
-        let rings = pool(&boxes, [0.7, 1.1, 0.5], 1.0, 3, &mut ground);
-        assert_eq!(ground, 1.0);
-        let cells: Vec<_> = rings.iter().flatten().collect();
-        assert!(!cells.is_empty());
-        for r in cells {
-            assert!(r[0] >= 0.2 - 0.07 && r[2] <= 1.0 + 1e-9, "{r:?}");
-            assert!(r[1] >= 0.0 && r[3] <= 1.0 + 1e-9, "{r:?}");
-            assert!(r[2] > r[0] && r[3] > r[1]);
-        }
-        let mut none = 0.0;
-        assert!(pool(&[], [0.0; 3], 1.0, 1, &mut none).is_empty());
-    }
-    #[test]
-    fn a_pools_rings_grow_without_covering_each_other() {
-        let boxes = [[-8.0, 0.0, -8.0, 8.0, 1.0, 8.0]];
-        let mut ground = 0.0;
-        let rings = pool(&boxes, [0.1, 1.2, 0.1], 1.0, 9, &mut ground);
-        let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
-        let total: f64 = rings.iter().flatten().map(area).sum();
-        assert!((1.0..3.2).contains(&total), "{total}");
-        assert!(rings.iter().all(|r| !r.is_empty()));
-        let quads: usize = rings.iter().map(Vec::len).sum();
-        assert!(quads < 250, "{quads}");
-    }
     #[test]
     fn a_hanging_limb_is_split_at_its_cut() {
         let i = species_index("minecraft:zombie").unwrap();
@@ -1426,6 +1425,8 @@ mod tests {
             layout,
             victim: 9,
             skin: None,
+            coat: None,
+            baby: false,
             hostile: true,
             origin,
             stand,
@@ -1446,8 +1447,8 @@ mod tests {
             phase: Phase::Settled,
             age: 100,
             texture: "skin".into(),
-            pool: vec![vec![[-0.5, -0.5, 0.5, 0.5]]],
-            ground: 0.0,
+            sent: Vec::new(),
+            owed: 0.0,
             mouths: Vec::new(),
             pressure: 0.0,
             shown: true,
@@ -1468,8 +1469,6 @@ mod tests {
         assert!((high - 1.0).abs() < 0.01, "head at {high}");
         let (left, right) = paper.span(0);
         assert!(((left + right) * 0.5 - 0.5).abs() < 0.1, "{left} {right}");
-        let pool = paper.quads.iter().filter(|q| q.0.ends_with("fluid"));
-        assert_eq!(pool.map(|q| q.2).collect::<Vec<_>>(), [0x4A_0F0C]);
         // With ragdolls off nothing is drawn, and the game's own death shows.
         client.scene().lying.get_mut(&5).unwrap().shown = false;
         let mut none = Paper::default();
