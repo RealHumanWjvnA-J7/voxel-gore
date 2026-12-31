@@ -1,5 +1,6 @@
 //! The two sets of options: the server's rules (a file per world) and each client's looks (the
 //! mod's page in Options > Mods). Each has presets, and every option can be set over them.
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::damage::{Mapping, Rules};
 use crate::model::{Category, Tissue};
 use mod_api::SettingSpecBuilder;
@@ -53,6 +54,8 @@ pub struct Server {
     pub chunk_seconds: u32,
     pub max_bodies: usize,
     pub voxel_size: u8,
+    /// Voxels half as big as `voxel_size` says.
+    pub double_detail: bool,
     pub voxels_per_tick: usize,
     pub heal: bool,
     pub regrow_limbs: bool,
@@ -81,6 +84,7 @@ impl Server {
             chunk_seconds: preset.pick([0, 15, 30, 60, 120]),
             max_bodies: preset.pick([0, 12, 32, 64, 128]),
             voxel_size: 1,
+            double_detail: false,
             voxels_per_tick: preset.pick([0, 1500, 4000, 8000, 16_000]),
             heal: true,
             regrow_limbs: true,
@@ -101,6 +105,12 @@ impl Server {
                 Category::Hostile => self.hostile,
                 Category::Boss => self.bosses,
             }
+    }
+    /// The voxel size new wounds and bodies get, as `voxel::SIZES` numbers it: half as big when
+    /// the world's rules or the settings page of the player who hosts it ask for double detail.
+    pub fn voxels(&self) -> u8 {
+        let double = self.double_detail || HOST_DOUBLE.load(Ordering::Relaxed);
+        self.voxel_size - u8::from(double)
     }
 
     /// Reads the config file's text. What can't be read keeps the preset's value and is named in
@@ -190,6 +200,7 @@ impl Server {
                     _ => return Err("voxel_size is 1 or 2".into()),
                 }
             }
+            "double_detail" => self.double_detail = yes(value)?,
             "voxels_per_tick" => {
                 self.voxels_per_tick = number(value, 0.0, 1_000_000.0)? as usize;
             }
@@ -233,6 +244,10 @@ fn split_pair(line: &str) -> Option<(String, String)> {
         .then(|| (key.trim().to_owned(), value.to_owned()))
 }
 
+/// Double detail on this process's own settings page. A world played alone or opened to friends is
+/// run by the same process, so there it counts as a rule; a dedicated server has no such page.
+pub static HOST_DOUBLE: AtomicBool = AtomicBool::new(false);
+
 /// The file each world starts with.
 pub const DEFAULT_TEXT: &str = include_str!("default_rules.toml");
 
@@ -249,6 +264,8 @@ pub struct Client {
     pub drops: usize,
     /// Blood stays where it lands.
     pub pools: bool,
+    /// Stains in half texels, and bodies too in worlds this player hosts.
+    pub double: bool,
     /// Rain and water carry it off.
     pub wash: bool,
     pub wounds: bool,
@@ -330,6 +347,7 @@ impl Client {
             drops: preset.pick([0, 200, 500, 900, 1600]),
             pools: over("blood.pools", preset >= Preset::Medium),
             wash: on("blood.wash"),
+            double: on("double_detail"),
             wounds: over("body.wounds", preset != Preset::Off),
             dismember: over("body.dismemberment", preset >= Preset::Medium),
             ragdolls: over("body.ragdolls", preset != Preset::Off),
@@ -358,6 +376,7 @@ pub fn settings() -> Vec<mod_api::BuiltSettingSpec> {
     };
     let over = || names("override", &["preset", "on", "off"]);
     b.choice("preset", names("preset", &Preset::NAMES), 2);
+    b.toggle("double_detail", false);
     b.group("blood", |b| {
         b.choice(
             "color",
@@ -421,6 +440,19 @@ mod tests {
         assert_eq!((rules.max_bodies, rules.chunk_seconds), (7, 120));
         assert_eq!(rules.hits.damage_types[0].wound.class, Class::Ballistic);
         assert_eq!(rules.hits.weapons[0].id, "a:saw");
+    }
+    #[test]
+    fn double_detail_halves_either_size() {
+        for (text, size) in [
+            ("", 1),
+            ("double_detail = true", 0),
+            ("voxel_size = 2", 2),
+            ("voxel_size = 2\ndouble_detail = true", 1),
+        ] {
+            let (rules, problems) = Server::parse(text);
+            assert_eq!((rules.voxels(), problems.len()), (size, 0), "{text}");
+        }
+        assert!(!Client::read(|_| None).double);
     }
     #[test]
     fn mistakes_are_named_and_change_nothing() {

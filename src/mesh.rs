@@ -4,7 +4,7 @@
 //! itself baked. What a wound opened shows what it is made of.
 use crate::math::{V3, add, cross, dot, sub};
 use crate::model::BodyDef;
-use crate::voxel::{Bits, Grid, Layout, Mat};
+use crate::voxel::{Bits, Grid, Layout, Mat, halves};
 use mod_api::ModelPart;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +225,8 @@ pub fn build(
     skin: Option<&Skin>,
     out: &mut Vec<Quad>,
 ) {
+    // A texture is 16 texels long.
+    let most = 32 / halves(layout.vs).min(2);
     let p = &layout.parts[part];
     let mut mask: Vec<Option<(Paint, bool)>> = Vec::new();
     for (gi, g) in p.grids.iter().enumerate() {
@@ -268,7 +270,7 @@ pub fn build(
                 }
                 if any {
                     let plane_at = if up { layer + 1 } else { layer };
-                    merge(&mut mask, ns, nt, |lo, hi, (paint, hurt)| {
+                    merge(&mut mask, most, ns, nt, |lo, hi, (paint, hurt)| {
                         let face = fit.and_then(|b| b.faces[f]);
                         out.push(quad(
                             layout, g, fit, axis, up, plane_at, lo, hi, paint, hurt, face,
@@ -291,6 +293,8 @@ pub fn painted(
     skin: Option<&Skin>,
     out: &mut Vec<Quad>,
 ) {
+    // A texture is 16 texels long.
+    let most = 32 / halves(layout.vs).min(2);
     let p = &layout.parts[part];
     let g = &p.grids[0];
     let fit = skin.and_then(|s| s.0[part][0].as_ref());
@@ -324,7 +328,7 @@ pub fn painted(
             }
         }
         let plane_at = if up { g.n[axis] } else { 0 };
-        merge(&mut mask, ns, nt, |lo, hi, (paint, deep)| {
+        merge(&mut mask, most, ns, nt, |lo, hi, (paint, deep)| {
             let mut q = quad(
                 layout, g, fit, axis, up, plane_at, lo, hi, paint, deep, None,
             );
@@ -336,9 +340,10 @@ pub fn painted(
     }
 }
 
-/// Covers the mask's cells with rectangles of one look, at most 16 long.
+/// Covers the mask's cells with rectangles of one look, at most `most` long.
 fn merge<K: Copy + PartialEq>(
     mask: &mut [Option<K>],
+    most: usize,
     ns: usize,
     nt: usize,
     mut emit: impl FnMut([usize; 2], [usize; 2], K),
@@ -350,11 +355,11 @@ fn merge<K: Copy + PartialEq>(
             };
             let same = |i: usize, j: usize, mask: &[Option<K>]| mask[i + j * ns] == Some(key);
             let mut w = 1;
-            while i + w < ns && w < 16 && same(i + w, j, mask) {
+            while i + w < ns && w < most && same(i + w, j, mask) {
                 w += 1;
             }
             let mut h = 1;
-            while j + h < nt && h < 16 && (i..i + w).all(|x| same(x, j + h, mask)) {
+            while j + h < nt && h < most && (i..i + w).all(|x| same(x, j + h, mask)) {
                 h += 1;
             }
             for y in j..j + h {
@@ -402,10 +407,11 @@ fn quad(
             // A texel for a voxel's texel, kept inside the texture.
             None => {
                 let along = |i: usize, lo: usize, hi: usize| {
-                    let (vs, long) = (usize::from(layout.vs), hi - lo);
-                    let start = lo * vs % 16;
-                    let start = start.min(16usize.saturating_sub(long * vs));
-                    (start + (i - lo) * vs).min(16) as f64
+                    // In half texels, as a voxel may be one.
+                    let (vs, long) = (halves(layout.vs), hi - lo);
+                    let start = lo * vs % 32;
+                    let start = start.min(32usize.saturating_sub(long * vs));
+                    (start + (i - lo) * vs).min(32) as f64 * 0.5
                 };
                 [along(i, lo[0], hi[0]), along(j, lo[1], hi[1])]
             }

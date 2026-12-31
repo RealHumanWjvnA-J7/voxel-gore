@@ -511,7 +511,7 @@ impl World {
         // While it lives the game draws it whole, so nothing of it may come off yet.
         let whole = SPECIES[species].loose || baby(host, e);
         let w = self.wounded.entry(hit.entity).or_insert_with(|| {
-            let layout = Layout::of(species, config.voxel_size);
+            let layout = Layout::of(species, config.voxels());
             Wounded {
                 entity: e,
                 layout,
@@ -558,7 +558,8 @@ impl World {
         for f in outcome.off {
             self.chunk(host, config, e, level, layout, f, stand, feet, push);
         }
-        Some(outcome.removed)
+        // The budget counts voxels of a texel.
+        Some((outcome.removed as f64 / layout.fineness()).ceil() as usize)
     }
 
     /// A piece that came off a living body, as an entity of its own.
@@ -630,7 +631,7 @@ impl World {
                 (w.layout, w.state, fresh.map(|b| (b.1, b.2)))
             }
             None => {
-                let layout = Layout::of(species, config.voxel_size);
+                let layout = Layout::of(species, config.voxels());
                 (layout, BodyState::whole(layout), None)
             }
         };
@@ -1160,7 +1161,7 @@ impl Wounded {
         let limits = Limits {
             dismember,
             hang_chance: config.hang_chance,
-            max_voxels: budget.max(64),
+            max_voxels: (budget.max(64) as f64 * self.layout.fineness()) as usize,
         };
         carve::carve(self.layout, &mut self.state, &hit, &limits)
     }

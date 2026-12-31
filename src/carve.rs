@@ -3,7 +3,7 @@
 use crate::damage::{Class, Wound};
 use crate::math::{Pose, Rng, V3, add, any_perp, cross, dot, len, mul, norm_or, ray_box, sub};
 use crate::model::Role;
-use crate::voxel::{Bits, BodyState, Layout, Mat, bone_cut, pieces};
+use crate::voxel::{Bits, BodyState, Layout, Mat, bone_cut, pieces, texels};
 
 /// A hit in the body's model frame (texels, +y down), its parts at rest.
 #[derive(Clone, Copy, Debug)]
@@ -43,9 +43,6 @@ pub struct Outcome {
     pub hung: bool,
 }
 
-/// Pieces with fewer voxels than this are spray, not chunks.
-pub const CHUNK_MIN: usize = 6;
-
 /// The first voxel still there along the ray: its part, and where the ray meets it.
 pub fn trace(layout: &Layout, body: &BodyState, from: V3, dir: V3) -> Option<(usize, V3)> {
     trace_voxel(layout, body, from, dir).map(|(part, _, at)| (part, at))
@@ -69,7 +66,7 @@ fn trace_voxel(layout: &Layout, body: &BodyState, from: V3, dir: V3) -> Option<(
             while t < far {
                 let at = add(o, mul(d, t));
                 let c = std::array::from_fn(|a| {
-                    let cell = (at[a] - min[a]) / f64::from(layout.vs);
+                    let cell = (at[a] - min[a]) / texels(layout.vs);
                     (cell.max(0.0) as usize).min(g.n[a] - 1)
                 });
                 if !body.parts[pi].gone.get(g.index(c)) {
@@ -341,7 +338,7 @@ fn settle(
         let mut pieces = pieces(p, &state.gone, layout.vs);
         if vital {
             // It is dying: every piece is cut free by the ragdoll. Only the crumbs go here.
-            for piece in pieces.iter().filter(|b| b.count() < CHUNK_MIN) {
+            for piece in pieces.iter().filter(|b| b.count() < layout.chunk_min()) {
                 piece.ones().for_each(|i| state.gone.set(i, true));
             }
             continue;
@@ -356,7 +353,7 @@ fn settle(
         let hurt = state.hurt.clone();
         let mut free = |state: &mut crate::voxel::PartState, keep: Bits| {
             keep.ones().for_each(|i| state.gone.set(i, true));
-            if keep.count() >= CHUNK_MIN {
+            if keep.count() >= layout.chunk_min() {
                 let mut marks = hurt.clone();
                 (0..p.len())
                     .filter(|&i| !keep.get(i))
@@ -510,6 +507,35 @@ mod tests {
                 taken[0] < taken[1] && taken[1] < taken[2],
                 "{class:?} {taken:?}"
             );
+        }
+    }
+    #[test]
+    fn double_detail_takes_as_much_out() {
+        let kind = species_index("minecraft:zombie").unwrap();
+        let (one, half) = (Layout::of(kind, 1), Layout::of(kind, 0));
+        let limits = Limits {
+            max_voxels: usize::MAX,
+            ..LIMITS
+        };
+        for class in [Class::Blade, Class::Pierce, Class::Ballistic, Class::Blunt, Class::Blast] {
+            let share = |l: &Layout| {
+                let mut all = 0.0;
+                for (n, (x, y)) in [(0.0, 5.0), (1.5, 3.0), (-6.0, 4.0), (2.0, 17.0)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut b = BodyState::whole(l);
+                    let mut h = front(class, x, y, 0.4);
+                    h.seed = n as u64;
+                    let took = carve(l, &mut b, &h, &limits);
+                    all += took.map_or(0, |o| o.removed) as f64 / l.fineness();
+                }
+                all
+            };
+            let (a, b) = (share(one), share(half));
+            // A hole a texel wide is one column of voxels there, and round here.
+            let most = if class == Class::Pierce { 2.5 } else { 1.8 };
+            assert!(b > a * 0.45 && b < a * most, "{class:?}: {a} and {b}");
         }
     }
     #[test]

@@ -11,7 +11,7 @@
 use crate::carve::Fragment;
 use crate::math::{Pose, Quat, V3, add, cross, dot, len, mul, norm_or, sub};
 use crate::model::Role;
-use crate::voxel::{Bits, BodyState, Layout, Mat, pieces};
+use crate::voxel::{Bits, BodyState, Layout, Mat, pieces, texels};
 
 pub const TICK: f64 = 0.05;
 const SUBSTEPS: usize = 10;
@@ -56,7 +56,7 @@ pub fn assemble(layout: &Layout, body: &BodyState, jointed: bool) -> Assembly {
         let state = &body.parts[pi];
         let mid = match p.def.role {
             Role::Head | Role::Extra => None,
-            _ if p.slices() < 6 => None,
+            _ if p.slices() < if layout.vs == 0 { 12 } else { 6 } => None,
             _ => Some(state.hang.map_or(p.slices() / 2, usize::from)),
         };
         for piece in pieces(p, &state.gone, layout.vs) {
@@ -260,7 +260,7 @@ impl Ragdoll {
                 let p = &layout.parts[usize::from(f.part)];
                 let (mut com, mut weight) = ([0.0; 3], 0.0);
                 let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                let half = f64::from(layout.vs) * 0.5;
+                let half = texels(layout.vs) * 0.5;
                 for i in f.keep.ones() {
                     let c = p.centre(i, layout.vs);
                     let w = if p.mats[i] == Mat::Bone { 1.8 } else { 1.0 };
@@ -275,7 +275,7 @@ impl Ragdoll {
                 let (lo, hi) = (mul(sub(lo, com), texel), mul(sub(hi, com), texel));
                 // Water's weight is 1000 a block; a body is about that. Lighter pieces are
                 // counted as heavier than they are, so no joint holds a mass ratio over 10.
-                let mass = (weight * texel.powi(3) * 1000.0).max(1.5);
+                let mass = (weight / layout.fineness() * texel.powi(3) * 1000.0).max(1.5);
                 let s = sub(hi, lo);
                 let inertia = |a: f64, b: f64| mass / 12.0 * (a * a + b * b).max(0.02);
                 let rest = p.def.rest();
@@ -723,6 +723,26 @@ mod tests {
             assert!(lowest(&r) > -0.06, "{} sank to {}", s.kind, lowest(&r));
             assert!(high < top, "{} is still at {high}", s.kind);
             assert!(top < 6.0, "{} flew to {top}", s.kind);
+        }
+    }
+    #[test]
+    fn double_detail_weighs_and_falls_the_same() {
+        for kind in ["minecraft:zombie", "minecraft:pig", "minecraft:horse"] {
+            let at = |vs: u8| {
+                let l = Layout::of(species_index(kind).unwrap(), vs);
+                let parts = assemble(l, &BodyState::whole(l), true);
+                let r = Ragdoll::new(l, &parts, &STAND);
+                (parts.pieces.len(), parts.joints.len(), r)
+            };
+            let ((n, j, one), (m, k, mut half)) = (at(1), at(0));
+            assert_eq!((n, j), (m, k), "{kind}");
+            for (a, b) in one.bodies.iter().zip(&half.bodies) {
+                assert!((a.inv_mass / b.inv_mass - 1.0).abs() < 0.35, "{kind}");
+                assert!(len(sub(a.pose.p, b.pose.p)) < 0.05, "{kind}");
+            }
+            half.strike([0.0, 1.0, 0.0], [0.0, 1.0, -4.0], 0.0);
+            settle(&mut half, &floor());
+            assert!(half.ticks < MAX_TICKS && lowest(&half) > -0.06, "{kind}");
         }
     }
     #[test]

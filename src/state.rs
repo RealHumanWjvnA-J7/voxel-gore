@@ -150,8 +150,8 @@ impl Remains {
         for f in &self.parts.pieces {
             let n = self.layout.parts[usize::from(f.part)].len();
             o.u8(f.part);
-            f.keep.write(n, &mut o.0);
-            f.hurt.write(n, &mut o.0);
+            f.keep.put(n, self.layout.vs, &mut o.0);
+            f.hurt.put(n, self.layout.vs, &mut o.0);
         }
         o.u8(self.parts.joints.len() as u8);
         for j in &self.parts.joints {
@@ -204,8 +204,8 @@ impl Remains {
             let n = layout.parts.get(usize::from(part))?.len();
             parts.pieces.push(Fragment {
                 part,
-                keep: Bits::read(n, &mut i.0)?,
-                hurt: Bits::read(n, &mut i.0)?,
+                keep: Bits::get_from(n, vs, &mut i.0)?,
+                hurt: Bits::get_from(n, vs, &mut i.0)?,
             });
         }
         for _ in 0..i.u8()? {
@@ -336,6 +336,30 @@ mod tests {
         for cut in 0..bytes.len() {
             assert!(Remains::decode(&bytes[..cut]).is_none(), "cut at {cut}");
         }
+    }
+    #[test]
+    fn a_detailed_body_costs_not_much_more() {
+        for s in crate::model::SPECIES {
+            let layout = Layout::of(species_index(s.kind).unwrap(), 0);
+            let mut r = remains(s.kind);
+            r.layout = layout;
+            let mut body = BodyState::whole(layout);
+            // Holes all over it.
+            for (n, p) in body.parts.iter_mut().enumerate() {
+                let all = layout.parts[n].len();
+                (0..all).filter(|i| i / 9 % 5 == 1).for_each(|i| p.gone.set(i, true));
+                (0..all).filter(|i| i / 31 % 7 == 1).for_each(|i| p.hurt.set(i, true));
+            }
+            r.parts = assemble(layout, &body, true);
+            let bytes = r.encode();
+            assert!(bytes.len() < 60_000, "{}: {}", s.kind, bytes.len());
+            assert_eq!(Remains::decode(&bytes).unwrap().parts, r.parts);
+        }
+        let whole = remains("minecraft:zombie");
+        let layout = Layout::of(whole.layout.species, 0);
+        let parts = assemble(layout, &BodyState::whole(layout), true);
+        let bytes = Remains { layout, parts, ..whole }.encode();
+        assert!(bytes.len() < 2500, "{}", bytes.len());
     }
     #[test]
     fn a_death_costs_little_on_the_wire() {

@@ -3,11 +3,11 @@
 //!
 //! A living body is carved at rest, in its model's frame. A dead one's pieces each lie their own
 //! way, so here the wound's shape stays in the world and every piece is held against it.
-use crate::carve::{CHUNK_MIN, Fragment, Shape};
+use crate::carve::{Fragment, Shape};
 use crate::damage::{Class, Wound};
 use crate::math::{Rng, V3, add, dot, len, mul, norm_or, ray_box, sub};
 use crate::ragdoll::{Assembly, Joint, MAX_PIECES, Ragdoll, Stand, distance};
-use crate::voxel::{Bits, Layout, pieces};
+use crate::voxel::{Bits, Layout, pieces, texels};
 
 /// A body as it lies.
 #[derive(Clone, Copy)]
@@ -37,7 +37,7 @@ impl Body<'_> {
     }
     /// The first voxel along a line of length `reach`: how far it is, and where.
     pub fn meet(&self, from: V3, dir: V3, reach: f64) -> Option<(f64, V3)> {
-        let near = self.texel() * 0.8 * f64::from(self.layout.vs);
+        let near = self.texel() * 0.8 * texels(self.layout.vs);
         let mut best: Option<(f64, V3)> = None;
         for (i, b) in self.doll.bodies.iter().enumerate() {
             let (lo, hi) = self.doll.hull(i);
@@ -127,7 +127,7 @@ pub fn cut(body: &Body<'_>, blow: &Blow) -> Option<Cut> {
             .filter(|&v| !keep.get(v))
             .for_each(|v| gone.set(v, true));
         for keep in pieces(p, &gone, body.layout.vs) {
-            if keep.count() < CHUNK_MIN {
+            if keep.count() < body.layout.chunk_min() {
                 continue;
             }
             let mut marks = Bits::new(p.len());

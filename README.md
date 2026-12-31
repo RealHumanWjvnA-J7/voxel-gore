@@ -70,12 +70,17 @@ keeps the preset's value and is named in the console.
 | `max_bodies` | 0 | 12 | **32** | 64 | 128 | At once; a new one replaces the oldest |
 | `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
 
-Not set by the preset: `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
+Not set by the preset: `double_detail` (`false`), `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
 `arm_loss_drops_item`, `mutilate_bodies`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
 
 ## Each player's looks
 
 **Options > Mods > Voxel Gore.** Nothing here reaches the server.
+
+**Double detail** makes blood, wounds, chunks and bodies of pieces half as big: 8 voxels for each one, and 4 stains.
+Wounds go as deep, bodies weigh as much and pools get as wide as before. It is off at first, as it is up to 8 times the
+work. On this page it covers everything in a world you host. On someone else's server it covers your blood, and the
+server's `double_detail` the rest. Wounds that are already there keep their size.
 
 | Setting | Off | Low | **Medium** | High | Extreme |
 |---|---|---|---|---|---|

@@ -24,6 +24,9 @@ max_bodies = "preset"
 
 # The edge of a voxel in texels: 1 (fine) or 2 (coarse: cheaper, but limbs have no visible bone).
 voxel_size = 1
+# Voxels half as big: twice the detail in wounds, chunks and bodies, at up to 8 times the work. The host of a world
+# can also switch it on in Options > Mods > Voxel Gore. Wounds already there keep their size.
+double_detail = false
 # Hits past this many voxels in one tick wait for the next.
 voxels_per_tick = "preset"
 

@@ -1,6 +1,8 @@
 {
   "voxel_gore.setting.preset": "Preset",
   "voxel_gore.setting.preset.tooltip": "What you see. The rules of what happens belong to the world.",
+  "voxel_gore.setting.double_detail": "Double detail",
+  "voxel_gore.setting.double_detail.tooltip": "Blood, wounds and bodies in pieces half as big. Needs a faster computer. On someone else's server only the blood changes: its owner decides the rest.",
   "voxel_gore.setting.blood": "Blood",
   "voxel_gore.setting.body": "Bodies",
   "voxel_gore.setting.who": "Show gore on",

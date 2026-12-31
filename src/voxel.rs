@@ -6,8 +6,21 @@ use crate::math::V3;
 use crate::model::{BoxDef, PartDef, Role, SPECIES, Tissue};
 use std::sync::OnceLock;
 
-/// The voxel edges a server may choose, in texels.
-pub const SIZES: [u8; 2] = [1, 2];
+/// The voxel edges a server may choose, by the number they are saved and sent as. That is the
+/// edge in texels, but 0 is half a texel.
+pub const SIZES: [u8; 3] = [0, 1, 2];
+/// A voxel's edge in half texels.
+pub fn halves(vs: u8) -> usize {
+    [1, 2, 4][usize::from(vs.min(2))]
+}
+/// A voxel's edge in texels.
+pub fn texels(vs: u8) -> f64 {
+    halves(vs) as f64 * 0.5
+}
+/// Bits past this many bytes a body are sent packed.
+fn packed(vs: u8) -> bool {
+    vs == 0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mat {
@@ -58,6 +71,48 @@ impl Bits {
             .map(move |w| at * 64 + w.trailing_zeros() as usize)
         })
     }
+    /// Writes them as bodies of voxel size `vs` are sent: the finest packed, for they are many and
+    /// mostly alike. A length byte below 128 is followed by one more bytes than it says; one above
+    /// by a single byte that stands for as many as it is over 126.
+    pub fn put(&self, len: usize, vs: u8, out: &mut Vec<u8>) {
+        if !packed(vs) {
+            return self.write(len, out);
+        }
+        let mut plain = Vec::new();
+        self.write(len, &mut plain);
+        let mut rest = plain.as_slice();
+        let run = |s: &[u8]| s.iter().take(129).take_while(|b| **b == s[0]).count();
+        while !rest.is_empty() {
+            let same = run(rest);
+            if same > 1 {
+                out.extend([(same + 126) as u8, rest[0]]);
+                rest = &rest[same..];
+                continue;
+            }
+            let n = (1..rest.len().min(128)).find(|&i| run(&rest[i..]) > 2);
+            let n = n.unwrap_or(rest.len().min(128));
+            out.push((n - 1) as u8);
+            out.extend(&rest[..n]);
+            rest = &rest[n..];
+        }
+    }
+    pub fn get_from(len: usize, vs: u8, input: &mut &[u8]) -> Option<Self> {
+        if !packed(vs) {
+            return Self::read(len, input);
+        }
+        let mut plain = Vec::new();
+        while plain.len() < len.div_ceil(8) {
+            let n = usize::from(take(input, 1)?[0]);
+            if n < 128 {
+                plain.extend(take(input, n + 1)?);
+            } else {
+                let b = take(input, 1)?[0];
+                plain.resize(plain.len() + n - 126, b);
+            }
+        }
+        let mut plain = plain.as_slice();
+        Self::read(len, &mut plain).filter(|_| plain.is_empty())
+    }
     pub fn write(&self, len: usize, out: &mut Vec<u8>) {
         let bytes = self.0.iter().flat_map(|w| w.to_le_bytes());
         out.extend(bytes.take(len.div_ceil(8)));
@@ -106,8 +161,8 @@ impl Grid {
     /// The voxel edge `at` along `axis`, in texels in the part's frame. The last voxel is cut to
     /// the box, so a 3 wide arm stays 3 wide at a voxel size of 2.
     pub fn edge(&self, axis: usize, at: usize, vs: u8) -> f64 {
-        let along = (at * usize::from(vs)).min(usize::from(self.def.size[axis]));
-        f64::from(self.def.min[axis]) + along as f64
+        let along = (at * halves(vs)).min(usize::from(self.def.size[axis]) * 2);
+        f64::from(self.def.min[axis]) + along as f64 * 0.5
     }
     pub fn centre(&self, c: [usize; 3], vs: u8) -> V3 {
         std::array::from_fn(|a| (self.edge(a, c[a], vs) + self.edge(a, c[a] + 1, vs)) * 0.5)
@@ -131,6 +186,7 @@ pub struct PartLayout {
     pub def: &'static PartDef,
     pub grids: Vec<Grid>,
     pub mats: Vec<Mat>,
+    pub vs: u8,
     /// The axis its slices are counted along, and whether the joint is at the high end.
     pub axis: usize,
     pub joint_high: bool,
@@ -189,10 +245,19 @@ pub struct Layout {
 impl Layout {
     /// The layout of species `species` at voxel size `vs` (one of [`SIZES`]).
     pub fn of(species: usize, vs: u8) -> &'static Self {
-        static ALL: OnceLock<Vec<[OnceLock<Layout>; 2]>> = OnceLock::new();
+        static ALL: OnceLock<Vec<[OnceLock<Layout>; 3]>> = OnceLock::new();
         let all = ALL.get_or_init(|| SPECIES.iter().map(|_| Default::default()).collect());
-        all[species][usize::from(vs != 1)]
-            .get_or_init(|| Self::build(species, if vs == 1 { 1 } else { 2 }))
+        let vs = vs.min(2);
+        all[species][usize::from(vs)].get_or_init(|| Self::build(species, vs))
+    }
+    /// How many voxels make up what one of a texel does. Counts are set against it, so that a
+    /// hit does the same at every size.
+    pub fn fineness(&self) -> f64 {
+        texels(self.vs).powi(3).recip()
+    }
+    /// Pieces with fewer voxels than this are spray, not chunks.
+    pub fn chunk_min(&self) -> usize {
+        if self.vs == 0 { 48 } else { 6 }
     }
     fn build(species: usize, vs: u8) -> Self {
         let s = &SPECIES[species];
@@ -217,7 +282,7 @@ fn part(def: &'static PartDef, tissue: Tissue, vs: u8) -> PartLayout {
         let grid = Grid {
             def: *b,
             start: mats.len(),
-            n: b.size.map(|s| usize::from(s.div_ceil(vs))),
+            n: b.size.map(|s| (usize::from(s) * 2).div_ceil(halves(vs))),
         };
         for i in 0..grid.len() {
             mats.push(material(def, &grid, grid.cell(grid.start + i), tissue, vs));
@@ -247,6 +312,7 @@ fn part(def: &'static PartDef, tissue: Tissue, vs: u8) -> PartLayout {
         def,
         grids,
         mats,
+        vs,
         axis,
         joint_high: high < low,
     }
@@ -269,14 +335,18 @@ fn material(def: &PartDef, g: &Grid, c: [usize; 3], tissue: Tissue, vs: u8) -> M
     let depth = (0..3)
         .map(|a| f64::from(g.def.size[a]) * 0.5 - off[a])
         .fold(f64::INFINITY, f64::min);
+    // Bones and skull are as thick at half a texel as at one.
+    let thick = texels(vs).max(1.0);
     match def.role {
-        Role::Head if depth < 1.0 + f64::from(vs) => Mat::Bone,
+        Role::Head if depth < 1.0 + thick => Mat::Bone,
         Role::Head => Mat::Organ,
         Role::Torso => {
             // The back is at the box's high z, also in a quadruped's lying body.
-            let spine = off[0] <= 1.0 && c[2] + 2 == g.n[2];
+            let back = f64::from(g.def.min[2]) + f64::from(g.def.size[2]) - at[2];
+            let spine = off[0] <= 1.0 && (thick..2.0 * thick).contains(&back);
             let rib_cage = c[1] * 5 < g.n[1] * 3;
-            let rib = rib_cage && c[1] % 2 == 1 && depth < 1.0 + f64::from(vs);
+            let row = if vs == 0 { c[1] / 2 } else { c[1] };
+            let rib = rib_cage && row % 2 == 1 && depth < 1.0 + thick;
             if spine || rib {
                 Mat::Bone
             } else if off[0] < f64::from(g.def.size[0]) * 0.5 - 2.0 {
@@ -361,10 +431,10 @@ impl BodyState {
                 out.push(at);
             }
             if flags & 1 != 0 {
-                s.gone.write(p.len(), &mut out);
+                s.gone.put(p.len(), layout.vs, &mut out);
             }
             if flags & 2 != 0 {
-                s.hurt.write(p.len(), &mut out);
+                s.hurt.put(p.len(), layout.vs, &mut out);
             }
         }
         out
@@ -387,10 +457,10 @@ impl BodyState {
                 s.hang = (usize::from(at) < p.slices()).then_some(at);
             }
             if flags & 1 != 0 {
-                s.gone = Bits::read(p.len(), input)?;
+                s.gone = Bits::get_from(p.len(), vs, input)?;
             }
             if flags & 2 != 0 {
-                s.hurt = Bits::read(p.len(), input)?;
+                s.hurt = Bits::get_from(p.len(), vs, input)?;
             }
         }
         input.is_empty().then_some((layout, state))
@@ -543,7 +613,8 @@ pub fn bone_cut(p: &PartLayout, gone: &Bits) -> Option<usize> {
         }
     }
     let loose = || (0..g.len()).filter(|&i| bone(i) && !gone.get(i) && !held.get(i));
-    (loose().count() >= SPLINTER)
+    let least = if p.vs == 0 { SPLINTER * 8 } else { SPLINTER };
+    (loose().count() >= least)
         .then(|| loose().map(|i| p.slice(i)).min())
         .flatten()
 }
@@ -613,6 +684,44 @@ mod tests {
             let size = state.encode(layout).len();
             assert!(size < 2600, "{}: {size}", s.kind);
         }
+    }
+    #[test]
+    fn half_a_texel_is_the_same_body_finer() {
+        for (i, s) in SPECIES.iter().enumerate() {
+            let (one, half) = (Layout::of(i, 1), Layout::of(i, 0));
+            assert_eq!(half.voxels(), one.voxels() * 8, "{}", s.kind);
+            for (a, b) in one.parts.iter().zip(&half.parts) {
+                assert_eq!(b.slices(), a.slices() * 2);
+                let share = |p: &PartLayout| {
+                    let bone = p.mats.iter().filter(|m| **m == Mat::Bone).count();
+                    bone as f64 / p.len() as f64
+                };
+                let (a, b) = (share(a), share(b));
+                assert!((a > 0.0) <= (b > 0.0) && (a - b).abs() < 0.35, "{}: {a} {b}", s.kind);
+            }
+        }
+    }
+    #[test]
+    fn packed_bits_cross_and_are_small() {
+        let len = 5000;
+        let mut some = Bits::new(len);
+        (100..2300).for_each(|i| some.set(i, true));
+        let mut noise = Bits::new(len);
+        (0..len).filter(|i| i * i % 7 < 3).for_each(|i| noise.set(i, true));
+        for (bits, most) in [(Bits::new(len), 12), (Bits::full(len), 14), (some, 20), (noise, 635)]
+        {
+            let mut out = Vec::new();
+            bits.put(len, 0, &mut out);
+            assert!(out.len() <= most, "{} bytes", out.len());
+            let mut input = out.as_slice();
+            assert_eq!(Bits::get_from(len, 0, &mut input), Some(bits));
+            assert!(input.is_empty());
+            for cut in 0..out.len() {
+                assert_eq!(Bits::get_from(len, 0, &mut &out[..cut]), None);
+            }
+        }
+        // More than was asked for is refused, not taken for what follows.
+        assert_eq!(Bits::get_from(8, 0, &mut [255, 0].as_slice()), None);
     }
     #[test]
     fn cutting_a_slice_makes_two_pieces() {

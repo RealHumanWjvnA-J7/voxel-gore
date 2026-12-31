@@ -4,7 +4,7 @@
 //! entity layer. Bodies and chunks are entities whose drawing is replaced; between the server's
 //! key frames the same solver runs here.
 use crate::blood::{Blood, Ground, Jet, Spot, Wet, bright};
-use crate::config::Client as Looks;
+use crate::config::{Client as Looks, HOST_DOUBLE};
 use crate::damage::Class;
 use crate::math::{Pose, Quat, Rng, V3, add, any_perp, cross, len, mul, norm_or, sub};
 use crate::mesh::{Paint, Quad, Skin, build, painted, skin_near, skin_of};
@@ -22,12 +22,15 @@ use mod_api::{
     ParticleKey, ParticleOptions, PosedParts, WorldDepth, WorldQuad,
 };
 use std::collections::{HashMap, hash_map::Entry};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Bodies meshed in one tick at most. The rest follow in the next ones.
 const MESHES_PER_TICK: usize = 6;
 /// Drops one hit makes at most, whatever the settings multiply to.
 const DROPS_MAX: f64 = 600.0;
+/// The most rectangles of blood in a frame, the nearest first. The game takes 4096 from all mods.
+const BLOOD_QUADS: usize = 3400;
 /// The most places a body bleeds from.
 const MOUTHS: usize = 16;
 /// Volume a body lets out where it lies, for each of its voxels, and at most: blood's own measure,
@@ -62,7 +65,7 @@ struct Wounds {
     lost: Vec<bool>,
     dangling: bool,
     mouths: Vec<Mouth>,
-    /// Voxels gone, by which the next hit's own share is told.
+    /// Voxels gone, counted in ones of a texel, by which the next hit's own share is told.
     gone: usize,
     /// How hard it bleeds: up with each hit, down as it runs out.
     pressure: f64,
@@ -161,6 +164,7 @@ impl Client {
             let host: &dyn ClientHost = host;
             Looks::read(|key| host.setting("voxel_gore", key))
         });
+        HOST_DOUBLE.store(looks.double, Ordering::Relaxed);
         if let Some(player) = host.local_player() {
             if let Some(eye) = player.entity().eye_position(host) {
                 s.eye = eye;
@@ -241,8 +245,17 @@ impl Client {
         let mut quads = Vec::new();
         s.blood
             .draw(eye, f64::from(partial), looks.distance * 1.5, |q, argb| {
-                quads.push(WorldQuad::new(q, argb, WorldDepth::Tested));
+                quads.push((q, argb));
             });
+        if quads.len() > BLOOD_QUADS {
+            let far = |q: &([V3; 4], u32)| len(sub(q.0[0], eye));
+            quads.sort_by(|a, b| far(a).total_cmp(&far(b)));
+            quads.truncate(BLOOD_QUADS);
+        }
+        let quads: Vec<WorldQuad> = quads
+            .into_iter()
+            .map(|(q, argb)| WorldQuad::new(q, argb, WorldDepth::Tested))
+            .collect();
         // A refused batch draws nothing; smaller ones let what fits through.
         for some in quads.chunks(256) {
             if draw.quads(some).is_err() {
@@ -817,6 +830,7 @@ impl Scene {
             let before = doll.bodies.iter().map(|b| b.pose).collect();
             let voxels: usize = remains.parts.pieces.iter().map(|p| p.keep.count()).sum();
             let small = remains.stand.scale.powi(2);
+            let fine = remains.layout.fineness();
             free.insert(Lying {
                 remains,
                 doll,
@@ -826,7 +840,7 @@ impl Scene {
                 texture: String::new(),
                 meshes: None,
                 sent: bytes,
-                owed: (voxels as f64 * OWED * small).min(OWED_MOST),
+                owed: (voxels as f64 / fine * OWED * small).min(OWED_MOST),
                 mouths: Vec::new(),
                 pressure: 0.0,
                 shown: false,
@@ -893,6 +907,7 @@ impl Scene {
         self.rng = self.rng.wrapping_add(1);
         let mut rng = Rng(self.rng);
         self.blood.most = looks.drops;
+        self.blood.set_fine(looks.double);
         let mut jets: Vec<Jet> = Vec::new();
         let mut seeps: Vec<(V3, f64, u32)> = Vec::new();
         let size = 0.065 * f64::from(looks.particle_size);
@@ -1130,7 +1145,7 @@ fn wounds(
         lost: Vec::new(),
         dangling: false,
         mouths: Vec::new(),
-        gone: state.gone(),
+        gone: (state.gone() as f64 / layout.fineness()).ceil() as usize,
         pressure: 0.0,
         seen: None,
         category: Category::Passive,

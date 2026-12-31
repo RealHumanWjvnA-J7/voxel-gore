@@ -8,7 +8,7 @@
 use crate::math::{Rng, V3, add, any_perp, cross, dot, len, mul, norm_or, sub};
 use std::collections::HashMap;
 
-/// Cells to a block.
+/// Texels to a block.
 const SIDE: f64 = 16.0;
 /// Blocks a tick, each tick: what the game's own items fall by.
 const FALL: f64 = 0.04;
@@ -17,7 +17,7 @@ const DRAG: f64 = 0.0148;
 /// Ticks a drop falls for before it is given up, and drifts in water before it is gone.
 const DROP_LIFE: u16 = 160;
 const CLOUD_LIFE: u16 = 36;
-/// Volume is counted in cells filled one deep. This is what a drop one cell wide holds.
+/// Volume is counted in texels filled one deep, and a film by how deep it is. This is what a drop one cell wide holds.
 const DROP_FILL: f64 = 0.5;
 /// What a cell holds against its weight, by what it lies on.
 const HOLD_FLOOR: f32 = 0.9;
@@ -91,11 +91,20 @@ fn size_of(volume: f64) -> f64 {
 /// on the face's own two axes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Cell {
+    /// Half a texel wide, for double detail.
+    fine: bool,
     axis: u8,
     up: bool,
     plane: i32,
     b: i32,
     a: i32,
+}
+/// Cells to a block, and the texels one covers.
+fn side(fine: bool) -> f64 {
+    if fine { SIDE * 2.0 } else { SIDE }
+}
+fn area(fine: bool) -> f64 {
+    if fine { 0.25 } else { 1.0 }
 }
 /// A face's own two axes.
 fn sides(axis: u8) -> [usize; 2] {
@@ -106,13 +115,14 @@ fn sides(axis: u8) -> [usize; 2] {
     }
 }
 impl Cell {
-    fn at(p: V3, n: V3) -> (Self, f64) {
+    fn at(p: V3, n: V3, fine: bool) -> (Self, f64) {
         let axis = (0..3)
             .max_by(|&i, &j| n[i].abs().total_cmp(&n[j].abs()))
             .unwrap_or(1);
         let [a, b] = sides(axis as u8);
-        let cell = |v: f64| (v * SIDE).floor() as i32;
+        let cell = |v: f64| (v * side(fine)).floor() as i32;
         let me = Self {
+            fine,
             axis: axis as u8,
             up: n[axis] > 0.0,
             plane: (p[axis] * SIDE).round() as i32,
@@ -129,8 +139,8 @@ impl Cell {
     fn middle(self, plane: f64) -> V3 {
         let [a, b] = sides(self.axis);
         let mut p = [plane; 3];
-        p[a] = (f64::from(self.a) + 0.5) / SIDE;
-        p[b] = (f64::from(self.b) + 0.5) / SIDE;
+        p[a] = (f64::from(self.a) + 0.5) / side(self.fine);
+        p[b] = (f64::from(self.b) + 0.5) / side(self.fine);
         p
     }
     fn beside(self, a: i32, b: i32) -> Self {
@@ -178,6 +188,7 @@ impl Cell {
 struct Film {
     cell: Cell,
     plane: f64,
+    /// How deep it is, in texels.
     volume: f32,
     color: u32,
     born: u32,
@@ -222,9 +233,30 @@ pub struct Blood {
     begun: usize,
     /// The most drops in the air. New ones past it are not made.
     pub most: usize,
+    fine: bool,
 }
 
 impl Blood {
+    /// Cells of half a texel. What lies there in the other size is wiped away.
+    pub fn set_fine(&mut self, fine: bool) {
+        if self.fine != fine {
+            self.fine = fine;
+            self.wipe();
+        }
+    }
+    fn wipe(&mut self) {
+        self.films.clear();
+        self.index.clear();
+        self.moving.clear();
+        self.stale = true;
+    }
+    fn new_cells(&self) -> usize {
+        if self.fine { NEW_CELLS * 2 } else { NEW_CELLS }
+    }
+    fn most_cells(&self) -> usize {
+        let each = if self.fine { CELLS_PER_DROP * 3 } else { CELLS_PER_DROP };
+        (self.most * each).max(1)
+    }
     pub fn jet(&mut self, j: &Jet, light: f32, rng: &mut Rng) {
         let room = self.most.saturating_sub(self.drops.len());
         for _ in 0..j.count.min(room) {
@@ -256,8 +288,9 @@ impl Blood {
         if let Some((p, n)) = ground.meets(from, sub(at, [0.0, 1.0, 0.0]))
             && n[1] > 0.5
         {
-            let (cell, plane) = Cell::at(p, n);
-            self.pour(cell, plane, volume as f32, color, ground);
+            let (cell, plane) = Cell::at(p, n, self.fine);
+            let deep = (volume / area(self.fine)) as f32;
+            self.pour(cell, plane, deep, color, ground);
         }
     }
 
@@ -266,13 +299,13 @@ impl Blood {
         self.now = self.now.wrapping_add(1);
         self.begun = 0;
         if !keep_films && !self.films.is_empty() {
-            self.films.clear();
-            self.index.clear();
-            self.moving.clear();
-            self.stale = true;
+            self.wipe();
         }
         self.fly(keep_films, ground, rng);
-        self.flow(ground);
+        // Half as far a step takes two for the same way.
+        for _ in 0..if self.fine { 2 } else { 1 } {
+            self.flow(ground);
+        }
         self.look_round(ground);
         if self.stale || self.now.is_multiple_of(40) {
             self.stale = false;
@@ -357,9 +390,9 @@ impl Blood {
         let long = wide / steep;
         let along = norm_or(add(d.v, mul(n, -dot(d.v, n))), any_perp(n));
         let across = cross(n, along);
-        let (home, plane) = Cell::at(at, n);
+        let (home, plane) = Cell::at(at, n, self.fine);
         let mut cells = vec![home];
-        let reach = long.ceil().min(8.0) as i32 * 2;
+        let reach = (long.ceil().min(8.0) * 2.0 * side(self.fine) / SIDE) as i32;
         let ahead = mul(along, (long - wide) / SIDE);
         for b in -reach..=reach {
             for a in -reach..=reach {
@@ -371,7 +404,7 @@ impl Blood {
                 }
             }
         }
-        let share = (volume / cells.len() as f64) as f32;
+        let share = (volume / area(self.fine) / cells.len() as f64) as f32;
         let mut left = 0.0;
         for c in cells.into_iter().rev() {
             // The first cell, last in this order, takes what the others could not.
@@ -398,7 +431,7 @@ impl Blood {
             self.stale = true;
             return true;
         }
-        if self.begun >= NEW_CELLS {
+        if self.begun >= self.new_cells() {
             return false;
         }
         self.begun += 1;
@@ -409,7 +442,7 @@ impl Blood {
         true
     }
     fn begin(&mut self, c: Cell, plane: f64, volume: f32, color: u32, ground: &dyn Ground) {
-        if self.films.len() >= (self.most * CELLS_PER_DROP).max(1) {
+        if self.films.len() >= self.most_cells() {
             // The oldest of a few makes room.
             let n = self.films.len();
             let pick = (0..8)
@@ -470,7 +503,7 @@ impl Blood {
             if let Some(&i) = self.index.get(&c) {
                 self.films[i].volume -= lost;
                 // At rest until more comes; one that only waits for its turn stays awake.
-                let awake = lost > 0.0 || self.begun >= NEW_CELLS || self.drops.len() >= self.most;
+                let awake = lost > 0.0 || self.begun >= self.new_cells() || self.drops.len() >= self.most;
                 self.films[i].moves = awake;
                 if awake {
                     self.moving.push(c);
@@ -495,7 +528,7 @@ impl Blood {
             }
             // The rim holds until enough stands behind it, in some places more than in others.
             let rim = 0.12 + (c.noise() % 64) as f32 / 64.0 * 0.5;
-            if spare < rim || self.begun >= NEW_CELLS {
+            if spare < rim || self.begun >= self.new_cells() {
                 continue;
             }
             self.begun += 1;
@@ -518,7 +551,7 @@ impl Blood {
             self.pour(c, f.plane, m, f.color, ground);
             return m;
         }
-        if spare < 0.15 || self.begun >= NEW_CELLS {
+        if spare < 0.15 || self.begun >= self.new_cells() {
             return 0.0;
         }
         self.begun += 1;
@@ -534,7 +567,7 @@ impl Blood {
             }
         }
     }
-    /// A drop of `volume` falls from the film at `at`. Returns what fell.
+    /// A drop falls from the film at `at` and takes `volume` of its depth. Returns what fell.
     fn fall(&mut self, f: &Film, at: V3, volume: f32) -> f32 {
         if volume < 0.12 || self.drops.len() >= self.most {
             return 0.0;
@@ -544,7 +577,7 @@ impl Blood {
             p,
             before: p,
             v: [0.0; 3],
-            size: size_of(f64::from(volume)),
+            size: size_of(f64::from(volume) * area(f.cell.fine)),
             color: f.color,
             light: f.light,
             stains: true,
@@ -634,7 +667,7 @@ impl Blood {
             }
             let ends = [c.a, c.a + (j - i) as i32];
             let [a, b] = sides(c.axis);
-            let high = f64::from(c.b + 1) / SIDE;
+            let high = f64::from(c.b + 1) / side(self.fine);
             let same = last.iter().find(|l| l.0 == ends && l.1 == look);
             let patch = if let Some(&(_, _, p)) = same {
                 self.patches[p].corners[2][b] = high;
@@ -643,10 +676,10 @@ impl Blood {
             } else {
                 // Off the face by a hair, so that it isn't drawn into it.
                 let mut at = [plane + if c.up { 0.0035 } else { -0.0035 }; 3];
-                at[b] = f64::from(c.b) / SIDE;
-                at[a] = f64::from(ends[0]) / SIDE;
+                at[b] = f64::from(c.b) / side(self.fine);
+                at[a] = f64::from(ends[0]) / side(self.fine);
                 let mut corners = [at; 4];
-                corners[1][a] = f64::from(ends[1]) / SIDE;
+                corners[1][a] = f64::from(ends[1]) / side(self.fine);
                 corners[2][a] = corners[1][a];
                 corners[2][b] = high;
                 corners[3][b] = high;
@@ -819,7 +852,7 @@ mod tests {
     }
     fn volume(b: &Blood) -> f64 {
         let air: f64 = b.drops.iter().map(Drop::volume).sum();
-        air + b.films.iter().map(|f| f64::from(f.volume)).sum::<f64>()
+        air + b.films.iter().map(|f| f64::from(f.volume)).sum::<f64>() * area(b.fine)
     }
     fn falls(size: f64) -> f64 {
         let (mut b, mut rng) = blood(4);
@@ -920,6 +953,27 @@ mod tests {
         assert!(b.patches.len() < b.films.len());
     }
     #[test]
+    fn double_detail_is_the_same_pool_in_smaller_cells() {
+        let pool = |fine: bool| {
+            let (mut b, mut rng) = blood(800);
+            b.set_fine(fine);
+            for t in 0..500 {
+                if t < 100 {
+                    b.seep([0.5, 0.0, 0.5], 3.0, 0x8A_0303, &PLAIN);
+                }
+                b.tick(true, &PLAIN, &mut rng);
+            }
+            assert!((volume(&b) - 300.0).abs() < 3.0, "{}", volume(&b));
+            b
+        };
+        let (plain, fine) = (pool(false), pool(true));
+        let ratio = fine.films.len() as f64 / plain.films.len() as f64;
+        assert!((3.0..5.2).contains(&ratio), "{ratio} times the cells");
+        let mut b = plain;
+        b.set_fine(true);
+        assert!(b.films.is_empty(), "sizes don't mix");
+    }
+    #[test]
     fn a_pool_drips_over_an_edge() {
         let room = Room { edge: 0.8, ..PLAIN };
         let (mut b, mut rng) = blood(800);
@@ -938,7 +992,7 @@ mod tests {
             ..PLAIN
         };
         let (mut b, mut rng) = blood(800);
-        let (cell, plane) = Cell::at([3.0, 1.0, 0.5], [-1.0, 0.0, 0.0]);
+        let (cell, plane) = Cell::at([3.0, 1.0, 0.5], [-1.0, 0.0, 0.0], false);
         assert!(b.pour(cell, plane, 20.0, 0x8A_0303, &room));
         for _ in 0..400 {
             b.tick(true, &room, &mut rng);

@@ -56,6 +56,9 @@ Set the same preset in the rules file and the settings page. In each cell, check
 - [ ] Shoot a body with a bow and with a gun, and blow it up. Pieces come off and move.
 - [ ] A cold cow, a black horse and a tame wolf keep their colours as bodies.
 
+- [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and
+      wide as before. Turn it on and off in mid-game. Note the frame rate with ten bodies about.
+
 ## 4b. Blood
 
 - [ ] A hit bursts where it lands, visibly outside the body.
