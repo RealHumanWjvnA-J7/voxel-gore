@@ -1,0 +1,475 @@
+//! The two sets of options: the server's rules (a file per world) and each client's looks (the
+//! mod's page in Options > Mods). Each has presets, and every option can be set over them.
+use crate::damage::{Mapping, Rules};
+use crate::model::{Category, Tissue};
+use mod_api::SettingSpecBuilder;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Preset {
+    Off,
+    Low,
+    Medium,
+    High,
+    Extreme,
+}
+impl Preset {
+    pub const NAMES: [&str; 5] = ["off", "low", "medium", "high", "extreme"];
+    const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Extreme,
+    ];
+    fn parse(s: &str) -> Option<Self> {
+        let at = Self::NAMES.iter().position(|n| *n == s)?;
+        Some(Self::ALL[at])
+    }
+    fn pick<T: Copy>(self, by: [T; 5]) -> T {
+        by[self as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ragdolls {
+    Off,
+    /// Loose pieces, no joints.
+    Simple,
+    Jointed,
+}
+
+/// The server's rules.
+#[derive(Clone, Debug)]
+pub struct Server {
+    pub preset: Preset,
+    /// Multiplies every hit's share of the victim's health before it is carved.
+    pub severity: f64,
+    pub dismember: bool,
+    pub hang_chance: f64,
+    pub ragdolls: Ragdolls,
+    pub impulse: f64,
+    pub chunk_seconds: u32,
+    pub max_bodies: usize,
+    pub voxel_size: u8,
+    pub voxels_per_tick: usize,
+    pub heal: bool,
+    pub regrow_limbs: bool,
+    pub leg_loss: bool,
+    pub arm_loss: bool,
+    pub players: bool,
+    pub passive: bool,
+    pub hostile: bool,
+    pub bosses: bool,
+    pub hits: Rules,
+}
+impl Server {
+    pub fn preset(preset: Preset) -> Self {
+        Self {
+            preset,
+            severity: preset.pick([0.0, 0.6, 1.0, 1.25, 1.75]),
+            dismember: preset >= Preset::Medium,
+            hang_chance: preset.pick([0.0, 0.0, 0.6, 0.5, 0.3]),
+            ragdolls: if preset == Preset::Off {
+                Ragdolls::Off
+            } else {
+                Ragdolls::Jointed
+            },
+            impulse: preset.pick([0.0, 0.8, 1.0, 1.2, 1.7]),
+            chunk_seconds: preset.pick([0, 15, 30, 60, 120]),
+            max_bodies: preset.pick([0, 12, 32, 64, 128]),
+            voxel_size: 1,
+            voxels_per_tick: preset.pick([0, 1500, 4000, 8000, 16_000]),
+            heal: true,
+            regrow_limbs: true,
+            leg_loss: true,
+            arm_loss: true,
+            players: true,
+            passive: true,
+            hostile: true,
+            bosses: true,
+            hits: Rules::default(),
+        }
+    }
+    pub fn on(&self, c: Category) -> bool {
+        self.preset != Preset::Off
+            && match c {
+                Category::Player => self.players,
+                Category::Passive => self.passive,
+                Category::Hostile => self.hostile,
+                Category::Boss => self.bosses,
+            }
+    }
+
+    /// Reads the config file's text. What can't be read keeps the preset's value and is named in
+    /// the second answer.
+    pub fn parse(text: &str) -> (Self, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut lines = Vec::new();
+        let mut section = String::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = without_comment(line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.trim().to_owned();
+            } else if let Some((key, value)) = split_pair(line) {
+                lines.push((n + 1, section.clone(), key, value));
+            } else {
+                problems.push(format!("line {}: expected key = value", n + 1));
+            }
+        }
+        let preset = lines
+            .iter()
+            .find(|(_, s, k, _)| s.is_empty() && k == "preset");
+        let mut out = Self::preset(match preset {
+            Some((n, _, _, v)) => Preset::parse(v).unwrap_or_else(|| {
+                problems.push(format!("line {n}: no preset {v:?}"));
+                Preset::Medium
+            }),
+            None => Preset::Medium,
+        });
+        for (n, section, key, value) in &lines {
+            let set = match section.as_str() {
+                "" if key == "preset" => Ok(()),
+                "" => out.set(key, value),
+                "damage_types" => Mapping::parse(key, value).map(|m| out.hits.damage_types.push(m)),
+                "weapons" => Mapping::parse(key, value).map(|m| out.hits.weapons.push(m)),
+                _ => Err(format!("no section [{section}]")),
+            };
+            if let Err(why) = set {
+                problems.push(format!("line {n}: {why}"));
+            }
+        }
+        (out, problems)
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        // `preset` anywhere keeps the preset's value.
+        if value == "preset" {
+            return Ok(());
+        }
+        fn number(value: &str, min: f64, max: f64) -> Result<f64, String> {
+            let n: f64 = value
+                .parse()
+                .map_err(|_| format!("{value:?} is no number"))?;
+            if (min..=max).contains(&n) {
+                Ok(n)
+            } else {
+                Err(format!("{n} is outside {min} to {max}"))
+            }
+        }
+        fn yes(value: &str) -> Result<bool, String> {
+            value
+                .parse()
+                .map_err(|_| format!("{value:?} is not true or false"))
+        }
+        match key {
+            "severity" => self.severity = number(value, 0.0, 10.0)?,
+            "dismemberment" => self.dismember = yes(value)?,
+            "tendon_chance" => self.hang_chance = number(value, 0.0, 1.0)?,
+            "ragdolls" => {
+                self.ragdolls = match value {
+                    "off" => Ragdolls::Off,
+                    "simple" => Ragdolls::Simple,
+                    "jointed" => Ragdolls::Jointed,
+                    _ => return Err(format!("ragdolls is off, simple or jointed, not {value:?}")),
+                }
+            }
+            "impulse" => self.impulse = number(value, 0.0, 10.0)?,
+            "chunk_seconds" => self.chunk_seconds = number(value, 0.0, 3600.0)? as u32,
+            "max_bodies" => self.max_bodies = number(value, 0.0, 512.0)? as usize,
+            "voxel_size" => {
+                self.voxel_size = match value {
+                    "1" => 1,
+                    "2" => 2,
+                    _ => return Err("voxel_size is 1 or 2".into()),
+                }
+            }
+            "voxels_per_tick" => {
+                self.voxels_per_tick = number(value, 0.0, 1_000_000.0)? as usize;
+            }
+            "wounds_heal" => self.heal = yes(value)?,
+            "limbs_regrow" => self.regrow_limbs = yes(value)?,
+            "leg_loss_slows" => self.leg_loss = yes(value)?,
+            "arm_loss_drops_item" => self.arm_loss = yes(value)?,
+            "players" => self.players = yes(value)?,
+            "passive_mobs" => self.passive = yes(value)?,
+            "hostile_mobs" => self.hostile = yes(value)?,
+            "bosses" => self.bosses = yes(value)?,
+            _ => return Err(format!("no option {key:?}")),
+        }
+        Ok(())
+    }
+}
+
+/// `line` up to a `#` outside quotes.
+fn without_comment(line: &str) -> &str {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+fn split_pair(line: &str) -> Option<(String, String)> {
+    let (key, rest) = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => line.split_once('=').map(|(k, _)| (k, &line[k.len()..]))?,
+    };
+    let value = rest.trim_start().strip_prefix('=')?.trim();
+    let value = match value.strip_prefix('"') {
+        Some(v) => v.strip_suffix('"')?,
+        None => value,
+    };
+    (!key.trim().is_empty() && !value.is_empty() && !value.contains('"'))
+        .then(|| (key.trim().to_owned(), value.to_owned()))
+}
+
+/// The file each world starts with.
+pub const DEFAULT_TEXT: &str = include_str!("default_rules.toml");
+
+/// One client's looks. Nothing here reaches the server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Client {
+    pub preset: Preset,
+    /// None lets each creature bleed its own colour.
+    pub blood: Option<u32>,
+    /// Blood particles for a hit worth all of the victim's health.
+    pub particles: f64,
+    pub particle_size: f32,
+    pub pools: bool,
+    pub wounds: bool,
+    pub dismember: bool,
+    pub ragdolls: bool,
+    pub max_bodies: usize,
+    pub distance: f64,
+    pub players: bool,
+    pub passive: bool,
+    pub hostile: bool,
+    pub bosses: bool,
+}
+/// The settings page's own colours, in the order of its choices after "natural".
+const COLORS: [u32; 5] = [0x8A_0303, 0x2F_8F2A, 0x1E_4FC8, 0x10_1010, 0xF2_F2F2];
+/// The blood of flesh when nothing else is chosen.
+pub const NATURAL: u32 = 0x8A_0303;
+
+impl Client {
+    pub fn on(&self, c: Category) -> bool {
+        self.preset != Preset::Off
+            && match c {
+                Category::Player => self.players,
+                Category::Passive => self.passive,
+                Category::Hostile => self.hostile,
+                Category::Boss => self.bosses,
+            }
+    }
+    /// The colour of what comes out of `tissue`. The player's own choice covers all that bleeds;
+    /// bone chips and metal keep theirs.
+    pub fn color(&self, tissue: Tissue) -> u32 {
+        match self.blood {
+            Some(c) if tissue.bleeds() => c,
+            _ => tissue.fluid().unwrap_or(NATURAL),
+        }
+    }
+
+    /// Reads the page through `read`, which answers a setting's kept text, or none.
+    pub fn read(read: impl Fn(&str) -> Option<String>) -> Self {
+        let specs = settings();
+        let value = |key: &str| {
+            let spec = specs.iter().map(|b| &b.spec).find(|s| s.key == key);
+            spec.map(|s| s.read(read(key).as_deref()))
+        };
+        use mod_api::SettingValue as V;
+        let choice = |key: &str| match value(key) {
+            Some(V::Choice(n)) => n,
+            _ => 0,
+        };
+        let number = |key: &str| match value(key) {
+            Some(V::Range(n)) => n,
+            _ => 0.0,
+        };
+        let on = |key: &str| matches!(value(key), Some(V::Toggle(true)));
+        let preset = Preset::ALL[choice("preset").min(4)];
+        // "As the preset", on, off.
+        let over = |key: &str, preset: bool| match choice(key) {
+            1 => true,
+            2 => false,
+            _ => preset,
+        };
+        // 0 is "as the preset".
+        let count = |key: &str, preset: f64| match number(key) {
+            n if n > 0.0 => n,
+            _ => preset,
+        };
+        let blood = match choice("blood.color") {
+            0 => None,
+            n if n <= COLORS.len() => Some(COLORS[n - 1]),
+            _ => match value("blood.custom") {
+                Some(V::Color(c)) => Some(c),
+                _ => None,
+            },
+        };
+        Self {
+            preset,
+            blood,
+            particles: preset.pick([0.0, 12.0, 30.0, 60.0, 120.0]) * number("blood.amount"),
+            particle_size: (preset.pick([0.0, 0.8, 1.0, 1.15, 1.4]) * number("blood.size")) as f32,
+            pools: over("blood.pools", preset >= Preset::Medium),
+            wounds: over("body.wounds", preset != Preset::Off),
+            dismember: over("body.dismemberment", preset >= Preset::Medium),
+            ragdolls: over("body.ragdolls", preset != Preset::Off),
+            max_bodies: count(
+                "performance.max_bodies",
+                preset.pick([0.0, 8.0, 20.0, 40.0, 96.0]),
+            ) as usize,
+            distance: count(
+                "performance.distance",
+                preset.pick([0.0, 32.0, 48.0, 64.0, 96.0]),
+            ),
+            players: on("who.players"),
+            passive: on("who.passive"),
+            hostile: on("who.hostile"),
+            bosses: on("who.bosses"),
+        }
+    }
+}
+
+/// The settings page.
+pub fn settings() -> Vec<mod_api::BuiltSettingSpec> {
+    let mut b = SettingSpecBuilder::new("voxel_gore");
+    let names = |group: &'static str, all: &'static [&'static str]| {
+        all.iter()
+            .map(move |n| format!("voxel_gore.choice.{group}.{n}"))
+    };
+    let over = || names("override", &["preset", "on", "off"]);
+    b.choice("preset", names("preset", &Preset::NAMES), 2);
+    b.group("blood", |b| {
+        b.choice(
+            "color",
+            names(
+                "color",
+                &[
+                    "natural", "red", "green", "blue", "black", "white", "custom",
+                ],
+            ),
+            0,
+        );
+        b.color("custom", NATURAL);
+        b.range("amount", 0.0, 4.0, 0.1, 1.0);
+        b.range("size", 0.2, 3.0, 0.1, 1.0);
+        b.choice("pools", over(), 0);
+    });
+    b.group("body", |b| {
+        b.choice("wounds", over(), 0);
+        b.choice("dismemberment", over(), 0);
+        b.choice("ragdolls", over(), 0);
+    });
+    b.group("who", |b| {
+        b.toggle("players", true);
+        b.toggle("passive", true);
+        b.toggle("hostile", true);
+        b.toggle("bosses", true);
+    });
+    b.group("performance", |b| {
+        b.range("max_bodies", 0.0, 128.0, 4.0, 0.0);
+        b.range("distance", 0.0, 128.0, 8.0, 0.0);
+    });
+    b.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::damage::Class;
+    use mod_api::SettingSpec;
+
+    fn specs() -> impl Iterator<Item = SettingSpec> {
+        settings().into_iter().map(|b| b.spec)
+    }
+
+    #[test]
+    fn the_shipped_file_is_the_medium_preset() {
+        let (rules, problems) = Server::parse(DEFAULT_TEXT);
+        assert_eq!(problems, Vec::<String>::new());
+        let medium = Server::preset(Preset::Medium);
+        assert_eq!(format!("{rules:?}"), format!("{medium:?}"));
+    }
+    #[test]
+    fn options_go_over_the_preset_wherever_it_stands() {
+        let text = "dismemberment = false\n# a note\npreset = \"extreme\" # loud\nmax_bodies = 7\n\
+                    [damage_types]\n\"mygun:*\" = \"gun 2 1.5\"\n[weapons]\n\"a:saw\" = \"blade\"";
+        let (rules, problems) = Server::parse(text);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(rules.preset, Preset::Extreme);
+        assert!(!rules.dismember);
+        assert_eq!((rules.max_bodies, rules.chunk_seconds), (7, 120));
+        assert_eq!(rules.hits.damage_types[0].wound.class, Class::Ballistic);
+        assert_eq!(rules.hits.weapons[0].id, "a:saw");
+    }
+    #[test]
+    fn mistakes_are_named_and_change_nothing() {
+        let text = "preset = \"loud\"\nmax_bodies = many\ntendon_chance = 3\nwhat = 1\nnonsense\n\
+                    voxel_size = 3\n[guns]\na = 1\n[damage_types]\n\"x\" = \"sharp\"";
+        let (rules, problems) = Server::parse(text);
+        assert_eq!(problems.len(), 8, "{problems:?}");
+        assert!(problems.iter().any(|p| p.starts_with("line 5:")));
+        let medium = Server::preset(Preset::Medium);
+        assert_eq!(format!("{rules:?}"), format!("{medium:?}"));
+    }
+    #[test]
+    fn off_is_off() {
+        let rules = Server::preset(Preset::Off);
+        assert!(!rules.on(Category::Player) && !rules.on(Category::Hostile));
+        let looks = Client::read(|k| (k == "preset").then(|| choice_text("preset", 0)));
+        assert_eq!(looks.preset, Preset::Off);
+        assert!(!looks.on(Category::Passive));
+    }
+    fn choice_text(key: &str, n: usize) -> String {
+        let spec = specs().find(|s| s.key == key).unwrap();
+        spec.store(mod_api::SettingValue::Choice(n)).unwrap()
+    }
+    #[test]
+    fn the_page_is_one_the_registrar_takes() {
+        for spec in specs() {
+            assert_eq!(spec.check(), Ok(()), "{}", spec.key);
+        }
+    }
+    #[test]
+    fn every_label_and_choice_has_its_english_text() {
+        let lang = include_str!("../assets/voxel_gore/lang/en_us.json");
+        for b in settings() {
+            let mut keys = vec![b.spec.label.clone()];
+            keys.extend(b.spec.tooltip.clone());
+            keys.extend(b.category.clone());
+            if let mod_api::SettingKind::Choice { options, .. } = &b.spec.kind {
+                keys.extend(options.iter().cloned());
+            }
+            for key in keys {
+                assert!(lang.contains(&format!("\"{key}\"")), "{key}");
+            }
+        }
+    }
+    #[test]
+    fn a_client_reads_its_page() {
+        let looks = Client::read(|_| None);
+        assert_eq!(looks.preset, Preset::Medium);
+        assert_eq!(
+            (looks.max_bodies, looks.pools, looks.blood),
+            (20, true, None)
+        );
+        assert_eq!(looks.color(Tissue::Flesh), NATURAL);
+        assert_ne!(looks.color(Tissue::Plant), NATURAL);
+        let looks = Client::read(|k| match k {
+            "blood.color" => Some(choice_text(k, 5)),
+            "blood.pools" => Some(choice_text(k, 2)),
+            _ => None,
+        });
+        assert!(!looks.pools);
+        assert_eq!(looks.color(Tissue::Plant), 0xF2_F2F2);
+        assert_ne!(looks.color(Tissue::Bone), 0xF2_F2F2);
+    }
+}

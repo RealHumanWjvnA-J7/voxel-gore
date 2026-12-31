@@ -1,0 +1,338 @@
+//! What crosses from the server to clients, and what a world keeps.
+//!
+//! | what | how | when | saved |
+//! |---|---|---|---|
+//! | a living body's wounds ([`WOUNDS`]) | attachment on the entity or player | once a hit, once a healing step | yes |
+//! | a ragdoll's or chunk's make-up ([`REMAINS`]) | attachment on its own entity | once, as it appears | no |
+//! | where its pieces are ([`MOTION`]) | attachment on its own entity | twice a second while it moves, once as it settles | no |
+//! | blood and its direction ([`Splash`]) | payload to players near | once a hit | no |
+//!
+//! Attachments also reach a client that comes into view later, so nothing is sent again by hand.
+use crate::carve::Fragment;
+use crate::math::{Pose, Quat, V3};
+use crate::model::species_index;
+use crate::ragdoll::{Assembly, Body, Joint, MAX_PIECES, Ragdoll, Stand};
+use crate::voxel::{Bits, Layout, SIZES, take};
+use mod_api::{AttachmentCodec, AttachmentError, AttachmentType, Compound, PayloadCodec, Tag};
+
+pub const REMAINS_KIND: &str = "voxel_gore:remains";
+
+const fn bytes(name: &'static str) -> AttachmentType<Vec<u8>> {
+    AttachmentType {
+        namespace: "voxel_gore",
+        name,
+        default: Vec::new,
+        codec: Some(AttachmentCodec {
+            encode: |v| Ok([("v".into(), Tag::ByteArray(v.clone()))].into()),
+            decode: |c: &Compound| match c.get(&"v".into()) {
+                Some(Tag::ByteArray(v)) => Ok(v.clone()),
+                _ => Err(AttachmentError::Decode),
+            },
+        }),
+        copy_on_death: false,
+        sync: true,
+    }
+}
+pub static WOUNDS: AttachmentType<Vec<u8>> = bytes("wounds");
+pub static REMAINS: AttachmentType<Vec<u8>> = bytes("remains");
+pub static MOTION: AttachmentType<Vec<u8>> = bytes("motion");
+
+/// Blood at a hit.
+#[derive(Clone, Debug, PartialEq, PayloadCodec)]
+pub struct Splash {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub dx: f32,
+    pub dy: f32,
+    pub dz: f32,
+    /// The damage over the victim's full health.
+    pub ratio: f32,
+    /// `Class` as a number.
+    pub class: u8,
+    /// The victim's type.
+    pub kind: String,
+    pub hostile: bool,
+}
+
+/// What a ragdoll or chunk entity is made of, and how it started.
+#[derive(Clone, Debug)]
+pub struct Remains {
+    pub layout: &'static Layout,
+    /// The dead entity these are of, whose own body a client then hides. 0 for a chunk.
+    pub victim: u32,
+    /// The player whose skin it wears.
+    pub skin: Option<u128>,
+    pub hostile: bool,
+    /// The dead entity's feet: pieces' places are from here.
+    pub origin: V3,
+    pub stand: Stand,
+    pub parts: Assembly,
+}
+
+#[derive(Default)]
+struct Out(Vec<u8>);
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f64) {
+        self.0.extend((v as f32).to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.0.extend(v.to_le_bytes());
+    }
+}
+struct In<'a>(&'a [u8]);
+impl In<'_> {
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        take(&mut self.0, N)?.try_into().ok()
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.array::<1>().map(|b| b[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+    /// A finite number.
+    fn f32(&mut self) -> Option<f64> {
+        let v = f32::from_le_bytes(self.array()?);
+        v.is_finite().then_some(f64::from(v))
+    }
+    fn f64(&mut self) -> Option<f64> {
+        let v = f64::from_le_bytes(self.array()?);
+        v.is_finite().then_some(v)
+    }
+    fn v3(&mut self) -> Option<V3> {
+        Some([self.f32()?, self.f32()?, self.f32()?])
+    }
+}
+
+impl Remains {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        let species = &crate::model::SPECIES[self.layout.species];
+        o.u8(1);
+        o.u8(species.kind.len() as u8);
+        o.0.extend(species.kind.bytes());
+        o.u8(self.layout.vs);
+        o.u32(self.victim);
+        o.u8(u8::from(self.skin.is_some()) | u8::from(self.hostile) << 1);
+        if let Some(uuid) = self.skin {
+            o.0.extend(uuid.to_le_bytes());
+        }
+        self.origin.iter().for_each(|v| o.f64(*v));
+        o.f32(self.stand.yaw);
+        o.f32(self.stand.scale);
+        o.u8(self.parts.pieces.len() as u8);
+        for f in &self.parts.pieces {
+            let n = self.layout.parts[usize::from(f.part)].len();
+            o.u8(f.part);
+            f.keep.write(n, &mut o.0);
+            f.hurt.write(n, &mut o.0);
+        }
+        o.u8(self.parts.joints.len() as u8);
+        for j in &self.parts.joints {
+            o.u8(j.a);
+            o.u8(j.b);
+            j.at.iter().for_each(|v| o.f32(f64::from(*v)));
+            o.f32(f64::from(j.limit));
+        }
+        o.0
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut i = In(bytes);
+        if i.u8()? != 1 {
+            return None;
+        }
+        let n = usize::from(i.u8()?);
+        let kind = std::str::from_utf8(take(&mut i.0, n)?).ok()?;
+        let species = species_index(kind)?;
+        let vs = i.u8()?;
+        if !SIZES.contains(&vs) {
+            return None;
+        }
+        let layout = Layout::of(species, vs);
+        let victim = i.u32()?;
+        let flags = i.u8()?;
+        let skin = if flags & 1 != 0 {
+            Some(u128::from_le_bytes(i.array()?))
+        } else {
+            None
+        };
+        let origin = [i.f64()?, i.f64()?, i.f64()?];
+        let stand = Stand {
+            yaw: i.f32()?,
+            scale: i.f32()?.clamp(0.01, 64.0),
+            vel: [0.0; 3],
+        };
+        let mut parts = Assembly::default();
+        let pieces = usize::from(i.u8()?);
+        if pieces > MAX_PIECES {
+            return None;
+        }
+        for _ in 0..pieces {
+            let part = i.u8()?;
+            let n = layout.parts.get(usize::from(part))?.len();
+            parts.pieces.push(Fragment {
+                part,
+                keep: Bits::read(n, &mut i.0)?,
+                hurt: Bits::read(n, &mut i.0)?,
+            });
+        }
+        for _ in 0..i.u8()? {
+            let (a, b) = (i.u8()?, i.u8()?);
+            let at = i.v3()?.map(|v| v as f32);
+            let limit = i.f32()? as f32;
+            if usize::from(a.max(b)) >= pieces {
+                return None;
+            }
+            parts.joints.push(Joint { a, b, at, limit });
+        }
+        i.0.is_empty().then_some(Self {
+            layout,
+            victim,
+            skin,
+            hostile: flags & 2 != 0,
+            origin,
+            stand,
+            parts,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Moving,
+    Settled,
+    /// Its time is up: it sinks for [`SINK_TICKS`], then its entity goes.
+    Sinking,
+}
+pub const SINK_TICKS: u32 = 30;
+
+/// A key frame: where every piece is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Motion {
+    pub phase: Phase,
+    /// Each piece's pose, speed and spin.
+    pub pieces: Vec<(Pose, V3, V3)>,
+}
+impl Motion {
+    pub fn of(phase: Phase, r: &Ragdoll) -> Self {
+        let piece = |b: &Body| (b.pose, b.vel, b.spin);
+        Self {
+            phase,
+            pieces: r.bodies.iter().map(piece).collect(),
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        o.u8(match self.phase {
+            Phase::Moving => 0,
+            Phase::Settled => 1,
+            Phase::Sinking => 2,
+        });
+        for (pose, vel, spin) in &self.pieces {
+            pose.p.iter().chain(&pose.q.0).for_each(|v| o.f32(*v));
+            if self.phase == Phase::Moving {
+                vel.iter().chain(spin).for_each(|v| o.f32(*v));
+            }
+        }
+        o.0
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut i = In(bytes);
+        let phase = match i.u8()? {
+            0 => Phase::Moving,
+            1 => Phase::Settled,
+            2 => Phase::Sinking,
+            _ => return None,
+        };
+        let mut pieces = Vec::new();
+        while !i.0.is_empty() {
+            if pieces.len() >= MAX_PIECES {
+                return None;
+            }
+            let p = i.v3()?;
+            let q = Quat([i.f32()?, i.f32()?, i.f32()?, i.f32()?]).normalized();
+            let (vel, spin) = if phase == Phase::Moving {
+                (i.v3()?, i.v3()?)
+            } else {
+                ([0.0; 3], [0.0; 3])
+            };
+            pieces.push((Pose { p, q }, vel, spin));
+        }
+        Some(Self { phase, pieces })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ragdoll::assemble;
+    use crate::voxel::BodyState;
+
+    fn remains(kind: &str) -> Remains {
+        let layout = Layout::of(species_index(kind).unwrap(), 1);
+        let mut body = BodyState::whole(layout);
+        body.parts[0].gone.set(30, true);
+        body.parts[1].hurt.set(9, true);
+        Remains {
+            layout,
+            victim: 77,
+            skin: Some(u128::MAX - 5),
+            hostile: true,
+            origin: [1.5, 64.0, -30_000_000.25],
+            stand: Stand {
+                yaw: 45.0,
+                scale: 0.9375,
+                vel: [0.0; 3],
+            },
+            parts: assemble(layout, &body, true),
+        }
+    }
+    #[test]
+    fn remains_cross_whole() {
+        let r = remains("minecraft:player");
+        let bytes = r.encode();
+        let got = Remains::decode(&bytes).unwrap();
+        assert_eq!(got.parts, r.parts);
+        assert_eq!((got.victim, got.skin, got.hostile), (77, r.skin, true));
+        assert_eq!(got.origin, r.origin);
+        assert_eq!(got.stand.scale, 0.9375);
+        for cut in 0..bytes.len() {
+            assert!(Remains::decode(&bytes[..cut]).is_none(), "cut at {cut}");
+        }
+    }
+    #[test]
+    fn a_death_costs_little_on_the_wire() {
+        let mut most = 0;
+        for s in crate::model::SPECIES {
+            let r = remains(s.kind);
+            let doll = Ragdoll::new(r.layout, &r.parts, &r.stand);
+            let frame = Motion::of(Phase::Moving, &doll).encode().len();
+            most = most.max(r.encode().len());
+            assert!(frame < 700, "{}: {frame}", s.kind);
+        }
+        assert!(most < 6000, "{most}");
+    }
+    #[test]
+    fn key_frames_cross_and_refuse_nonsense() {
+        let r = remains("minecraft:pig");
+        let doll = Ragdoll::new(r.layout, &r.parts, &r.stand);
+        for phase in [Phase::Moving, Phase::Settled, Phase::Sinking] {
+            let bytes = Motion::of(phase, &doll).encode();
+            let got = Motion::decode(&bytes).unwrap();
+            assert_eq!((got.phase, got.pieces.len()), (phase, doll.bodies.len()));
+            assert!(Motion::decode(&bytes[..bytes.len() - 1]).is_none());
+        }
+        assert!(Motion::decode(&[]).is_none());
+        assert!(Motion::decode(&[9]).is_none());
+        let mut bad = Motion::of(Phase::Settled, &doll).encode();
+        bad[1..5].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(Motion::decode(&bad).is_none());
+    }
+}

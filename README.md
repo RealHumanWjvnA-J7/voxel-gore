@@ -1,1 +1,168 @@
-# voxel-gore
+# Voxel Gore
+
+A native mod for [Horizon](https://github.com/horizon-rust/horizon) (Minecraft in Rust). Bodies are made of
+voxels: hits carve them where they land, limbs hang by their flesh and come off, and the dead fall as ragdolls.
+
+> **Not yet played.** It builds against the real SDK and its logic is tested, but it was written without a running
+> game. Work through [the in-game checklist](docs/TESTING.md) before you rely on it.
+
+Pinned to Horizon `66610a2` (Minecraft 26.4.1, 2026-12-30). It uses the mod API alone: no mixins, no other crates.
+What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md).
+
+## What it does
+
+- **Wounds.** Skin, flesh, bone and organs, one voxel to a texel. Depth goes by the damage over the victim's full
+  health. Blades cut, blunt blows bruise and break bones, arrows leave narrow holes, rounds go through and leave
+  wider, blasts tear craters.
+- **Dismemberment.** Cut a limb's bone and it hangs. Hit it again and it comes off as a thing of its own. A killing
+  blow can cut the trunk or head apart.
+- **Ragdolls.** Up to 24 rigid pieces on ball joints with limits, thrown by the killing blow. They fall, bounce,
+  float, settle, lie in a pool of blood, and sink away.
+- **Consequences.** Lost legs slow you, and a player without legs crawls. Losing the main arm drops what it held and
+  halves attack damage. Wounds close as health comes back.
+- **Two sets of options.** The server decides what happens. Each player decides what they see.
+
+| Full voxel bodies | |
+|---|---|
+| Players and like them | players (wide and slim), zombie, husk, drowned, zombified piglin, piglin, piglin brute, skeleton, stray, bogged, wither skeleton, enderman |
+| Others | villager, wandering trader, witch, pig, cow, mooshroom, sheep, chicken, creeper, iron golem |
+
+Every other creature, every baby and every mod's creature bleeds when hit and otherwise dies as usual. So does a
+creature whose model a resource pack reshapes: its wounds aren't drawn, and the console says so.
+
+## Install
+
+Both the server and the players need it. Install `voxel_gore.hmod` from the launcher's Mods page, or build it from
+this folder:
+
+```sh
+horizon-launcher native-build . --instance "My Instance" --trust-native-code
+```
+
+Joining without it was not tested: such a player would see vanilla deaths at best.
+
+## The world's rules
+
+`serverconfig/voxel_gore-server.toml` in the world's folder. Saving it applies it at once. A line that can't be read
+keeps the preset's value and is named in the console.
+
+| Option | Off | Low | **Medium** | High | Extreme | |
+|---|---|---|---|---|---|---|
+| `severity` | 0 | 0.6 | **1** | 1.25 | 1.75 | How deep hits go |
+| `dismemberment` | no | no | **yes** | yes | yes | Limbs and trunks come apart |
+| `tendon_chance` | 0 | 0 | **0.6** | 0.5 | 0.3 | A limb with its bone cut hangs instead of coming off |
+| `ragdolls` | off | jointed | **jointed** | jointed | jointed | `jointed`, `simple` (loose pieces) or `off` |
+| `impulse` | 0 | 0.8 | **1** | 1.2 | 1.7 | How hard blows throw bodies |
+| `chunk_seconds` | 0 | 15 | **30** | 60 | 120 | Before bodies and chunks sink |
+| `max_bodies` | 0 | 12 | **32** | 64 | 128 | At once; a new one replaces the oldest |
+| `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
+
+Not set by the preset: `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
+`arm_loss_drops_item`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
+
+## Each player's looks
+
+**Options > Mods > Voxel Gore.** Nothing here reaches the server.
+
+| Setting | Off | Low | **Medium** | High | Extreme |
+|---|---|---|---|---|---|
+| Blood particles for a hit worth full health | 0 | 12 | **30** | 60 | 120 |
+| Droplet size | 0 | 0.8 | **1** | 1.15 | 1.4 |
+| Pools | no | no | **yes** | yes | yes |
+| Wounds, ragdolls | no | yes | **yes** | yes | yes |
+| Dismemberment | no | no | **yes** | yes | yes |
+| Most bodies drawn | 0 | 8 | **20** | 40 | 96 |
+| Draw distance, blocks | 0 | 32 | **48** | 64 | 96 |
+
+Over the preset: blood colour (natural, red, green, blue, black, white, or your own), multipliers for amount and
+size, on or off for pools, wounds, dismemberment and ragdolls, who shows gore (players, passive, hostile, bosses),
+and the two limits. With ragdolls off you see the usual death.
+
+## Guns
+
+Any gun mod works to some degree, in this order:
+
+1. The server's own lines in `[damage_types]` and `[weapons]`:
+   `"mygun:bullet" = "gun 1.5 1 2.5 8"` is class, depth, width, how much wider it leaves, and push in blocks a second.
+2. The TaCZ adapter.
+3. A guess: a damage type or projectile named like a bullet, or an "arrow" that no arrow dealt.
+
+| TaCZ port | Its hits are known by | Checked |
+|---|---|---|
+| [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) | `tacz:bullet*`, or `minecraft:arrow` / `minecraft:indirect_magic` with no direct entity and a `tacz:` gun in hand | Read in its source. Pinned to an older build with mixins, so it **can't run beside this mod's pinned build** |
+| [Mathieumk2/tacz-horizon](https://github.com/Mathieumk2/tacz-horizon) | `armes:balle`, `armes:explosion` | Read in its source |
+| [dorfandiysoftware-glitch/TACZ-for-Horizon](https://github.com/dorfandiysoftware-glitch/TACZ-for-Horizon) | `minecraft:arrow` with no direct entity | Read in its source |
+
+None was run together with this mod. **Inferred, not read from the gun:** calibre comes from the damage dealt (5 is
+about a pistol, 9 a rifle, over 20 a heavy rifle), and the place from where the shooter looks as the hit lands, so
+a slow bullet at a moving shooter can mark the wrong spot.
+
+To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rules::default`.
+
+## Known limits
+
+- **Hit places.** The API gives none for damage. Vanilla projectiles are exact, players' blows follow their view, and
+  mobs' blows, falls and blasts are aimed at a likely part. All are traced against the body standing at rest, so a hit
+  on a swinging arm may land on the trunk.
+- **Living creatures don't ragdoll.** Only a player crawls; the API has no such pose for mobs, which are only slowed.
+- **A lost arm** drops its item once. The API can't stop a player from selecting another.
+- **Pieces** don't collide with each other or with entities. `simple` has no joints, and doesn't pretend to.
+- **Armour** goes with a lost limb as a whole slot: losing one arm hides the chestplate.
+- **Looks.** A wounded part loses the skin's outer layer. Wounded pigs, cows and chickens show the temperate
+  texture; villagers, sheep and the undead lose overlays such as clothes and wool on that part.
+- **Voxel size 2** has no visible bone in limbs, and so no hanging limbs.
+- **Ragdolls** start from the standing pose, not the one the creature died in.
+
+## What is kept
+
+| | Across save and load |
+|---|---|
+| Wounds of the living | Kept with the creature or player |
+| Bodies, chunks, blood | Not kept |
+
+A respawned player is whole.
+
+## Cost
+
+- A wound is sent once a hit, as one or two bits a voxel: under 500 bytes for a human body.
+- A body is sent once (about 1 KB for a human), then a key frame twice a second while it moves (about 600 bytes), and
+  one as it settles. A client that comes later is sent the same by the game.
+- Measured outside the game on a cloud machine, optimised: about 80 microseconds a tick for one moving human
+  ragdoll, about 130 for one large blast. So 32 bodies moving at once is about 2.5 ms of a 50 ms tick, and 128 about
+  10 ms. Settled bodies cost next to nothing.
+- Nothing is carved or simulated with no player within 96 blocks.
+- The caps are `max_bodies`, `voxels_per_tick`, 24 pieces a body, 400 particles a hit and 6 bodies meshed a tick.
+  Reading blocks allocates once a tick for each moving body, because the API returns a list.
+
+## Work on it
+
+```sh
+cargo install --locked --git https://github.com/horizon-rust/horizon --rev 66610a21ef0f07dd79a9c333f58d96a10c3b4186 cargo-horizon-mod
+```
+
+```sh
+cargo horizon-mod check
+```
+
+```sh
+cargo test
+```
+
+```sh
+cargo clippy --all-targets -- -D warnings
+```
+
+```sh
+cargo horizon-mod build
+```
+
+| File | |
+|---|---|
+| `model.rs`, `voxel.rs` | The bodies, their layers, what holds together, healing |
+| `damage.rs`, `carve.rs` | What a hit is, and what it does |
+| `ragdoll.rs` | The solver |
+| `state.rs` | What is sent and saved |
+| `server.rs`, `client.rs`, `mesh.rs` | The two halves, and turning voxels into quads |
+| `config.rs` | Both sets of options |
+
+MIT. Written from scratch: no code, asset or texture of another mod is in it.

@@ -1,0 +1,260 @@
+//! Voxel Gore: bodies that hits carve, limbs that come off, and ragdolls.
+//!
+//! The server decides ([`server`]) and each client draws by its own settings ([`client`]). The
+//! rest is plain logic with no game in it: which bodies there are ([`model`]), their voxels
+//! ([`voxel`]), what a hit is ([`damage`]) and does ([`carve`]), and how pieces fall
+//! ([`ragdoll`]).
+mod carve;
+mod client;
+mod config;
+mod damage;
+mod math;
+mod mesh;
+mod model;
+mod ragdoll;
+mod server;
+mod state;
+mod voxel;
+
+use mod_api::*;
+use state::Splash;
+use std::sync::Arc;
+
+const ID: &str = "voxel_gore";
+
+#[derive(Default)]
+struct Mod {
+    server: server::Server,
+    client: Arc<client::Client>,
+}
+
+impl Mod {
+    fn rules(&self, config: &ConfigFile) {
+        if config.mod_id != ID {
+            return;
+        }
+        for problem in self.server.set_config(&config.text) {
+            note(&format!("{}: {problem}", config.file));
+        }
+    }
+}
+
+#[mod_api::horizon_mod]
+impl Hooks for Mod {
+    fn register(&self, r: &mut dyn Registrar, context: &RegistrationContext) {
+        for built in config::settings() {
+            let key = built.spec.key.clone();
+            if let Err(e) = r.register_setting(built.spec) {
+                context.warn("voxel_gore.problem.setting", &[&key, &format!("{e:?}")]);
+            } else if let Some(category) = built.category
+                && let Err(e) = r.categorize_setting(&key, &category)
+            {
+                context.warn("voxel_gore.problem.setting", &[&key, &format!("{e:?}")]);
+            }
+        }
+        let _ = self.client.dust.set(r.particle_key("minecraft:dust"));
+        let declared = r.declare_general_entity(
+            "remains",
+            GeneralEntityCategory::Misc,
+            0.5,
+            0.5,
+            GeneralSavePolicy::NoSave,
+            false,
+            6,
+            KEEP_UP,
+            1,
+            &[],
+        );
+        if let Err(e) = declared {
+            context.warn("voxel_gore.problem.remains", &[&format!("{e:?}")]);
+        }
+        let client = self.client.clone();
+        let mut payloads = r.payload_handlers();
+        // A player without the mod still joins; they see vanilla.
+        let mut view = payloads.registrar("1").optional();
+        let token = view.play_to_client_typed::<Splash>(
+            PayloadId("voxel_gore:splash".into()),
+            move |splash, cx| {
+                let host = cx.client_host().map_err(|e| format!("{e:?}"))?;
+                client.splash(host, &splash);
+                Ok(())
+            },
+        );
+        let _ = server::SPLASH.set(token);
+    }
+
+    // The rules: a file per world.
+    fn register_configs(&self, _: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
+        event
+            .configs
+            .push(Config::new(ID, ConfigKind::Server, config::DEFAULT_TEXT));
+    }
+    fn config_loading(&self, _: HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
+        self.rules(event.config);
+    }
+    fn config_reloading(&self, _: HostSide<'_>, event: &mut ConfigReloadingEvent<'_>) {
+        self.rules(event.config);
+    }
+
+    // The server.
+    fn hears_projectile_impacts(&self, _: &dyn Host, event: &mut HearsProjectileImpactsEvent) {
+        event.hears |= self.server.config().preset != config::Preset::Off;
+    }
+    #[listener(priority = i32::MIN)]
+    fn projectile_impact(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut ProjectileImpactEvent<'_>,
+    ) -> Flow {
+        self.server.impact(host, event);
+        Flow::Continue
+    }
+    fn living_damage_post(
+        &self,
+        level: &mut dyn LevelRandomHost,
+        event: &mut LivingDamagePostEvent<'_>,
+    ) {
+        self.server.hurt(level, event);
+    }
+    /// Last, so a death another mod cancels is never heard.
+    #[listener(priority = i32::MIN)]
+    fn living_death(&self, _: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+        self.server.died(event);
+        Flow::Continue
+    }
+    fn entity_join_level(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut EntityJoinLevelEvent<'_>,
+    ) -> Flow {
+        if model::species_index(event.kind).is_some() {
+            self.server.joined(event.entity);
+        }
+        Flow::Continue
+    }
+    fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        if let Some(player) = host.player(event.player) {
+            self.server.joined(player.entity().id());
+        }
+    }
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        if let ServerTickPhase::ServerTickEnd {
+            world_running: true,
+        } = event.phase
+        {
+            self.server.tick(host);
+        }
+    }
+    fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut ServerStoppedEvent) {
+        self.server.clear();
+    }
+
+    // The client.
+    fn attachment_changed(&self, host: HostSide<'_>, event: &mut AttachmentChangedEvent<'_>) {
+        if let HostSide::Client(_) = host
+            && event.namespace == ID
+        {
+            self.client.changed(event.holder);
+        }
+    }
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
+        self.client.tick(host);
+    }
+    fn setting_changed(&self, _: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
+        if event.mod_id == ID {
+            self.client.reread();
+        }
+    }
+    fn client_resources_reloaded(
+        &self,
+        _: &mut dyn ClientHost,
+        _: &mut ClientResourcesReloadedEvent,
+    ) {
+        self.client.reload();
+    }
+    fn client_entity_leave(&self, _: &mut dyn ClientHost, event: &mut ClientEntityLeaveEvent<'_>) {
+        self.client.left(event.entity.id());
+    }
+    /// Before the new level's entities come, whichever way the old one went.
+    fn client_level_load(&self, _: &mut dyn ClientHost, _: &mut ClientLevelLoadEvent<'_>) {
+        self.client.clear();
+    }
+    fn register_entity_layers(
+        &self,
+        context: &RegistrationContext,
+        event: &mut RegisterEntityLayersEvent<'_>,
+    ) {
+        let layer = Arc::new(client::Layer(self.client.clone()));
+        let kinds = model::SPECIES
+            .iter()
+            .filter(|s| s.kind != "minecraft:player");
+        let targets = kinds
+            .map(|s| LayerTarget::Entity(s.kind.into()))
+            .chain([PlayerModel::Wide, PlayerModel::Slim].map(LayerTarget::Player));
+        for target in targets {
+            if let Err(e) = event.layers.add(target, layer.clone()) {
+                context.warn("voxel_gore.problem.layer", &[&e]);
+            }
+        }
+    }
+    fn render_living_pre(&self, _: &dyn ClientHost, event: &mut RenderLivingPreEvent<'_>) -> Flow {
+        if self.client.before(event.entity, event.hidden) {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+    fn render_worn_equipment(&self, _: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>) {
+        self.client.worn(event.entity, event.equipment);
+    }
+    fn render_non_living_pre(
+        &self,
+        _: &dyn ClientHost,
+        event: &mut RenderNonLivingPreEvent<'_>,
+    ) -> Flow {
+        if event.kind != state::REMAINS_KIND {
+            return Flow::Continue;
+        }
+        self.client
+            .remains(event.entity.id, event.entity.partial, event.draw);
+        Flow::Cancel
+    }
+}
+
+/// A line in the console. The API gives mods no logger, and a `log` crate of the mod's own would be
+/// a copy that nothing listens to.
+fn note(text: &str) {
+    eprintln!("[voxel_gore] {text}");
+}
+
+/// Ticks between the game's own position updates of a body: its key frames carry the rest.
+const KEEP_UP: i32 = 10;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mod_api::testing::{FakeHost, with_mods};
+
+    #[test]
+    fn a_death_is_heard_through_the_game_s_own_dispatch() {
+        let mods = vec![ModEntry::new(ID, Box::new(Mod::default()))];
+        with_mods(mods.into(), || {
+            let mut host = FakeHost::new();
+            let source = HurtSource {
+                damage_type: "minecraft:fall",
+                causing: 0,
+                direct: 0,
+                position: None,
+            };
+            let mut cancelled = false;
+            dispatch_living_death(
+                &mut host,
+                9,
+                "minecraft:zombie",
+                &source,
+                None,
+                &mut cancelled,
+            );
+            assert!(!cancelled, "this mod never keeps anything alive");
+        });
+    }
+}

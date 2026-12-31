@@ -1,0 +1,79 @@
+# In-game checklist
+
+None of this has been done yet. Use a creative world on the pinned build, mobs in the open on flat ground, and keep
+the console in view: the mod's lines start with `[voxel_gore]`.
+
+## 1. First look
+
+- [ ] The game starts, and the Mods page shows no warning for Voxel Gore.
+- [ ] Options > Mods > Voxel Gore shows every setting with readable names.
+- [ ] The world has `serverconfig/voxel_gore-server.toml`.
+- [ ] No `[voxel_gore] ... is not the model expected` line. If there is one, that creature's model differs from the
+      table in `src/model.rs`; note which.
+- [ ] Hit a zombie once with a sword. The cut is where you aimed, the rest of its texture is unchanged, and the part
+      doesn't jump, flicker or turn inside out as it walks.
+
+## 2. Weapons by preset
+
+Set the same preset in the rules file and the settings page. In each cell, check the wound, the blood and the death.
+
+| | Off | Low | Medium | High | Extreme |
+|---|---|---|---|---|---|
+| Sword: clean cut | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Axe: wider, deeper | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Trident, in hand and thrown | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Mace: bruise, broken limb | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Fist | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Fall: legs | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Anvil: head | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Bow, crossbow: hole where it struck | [ ] | [ ] | [ ] | [ ] | [ ] |
+| Gun: hole in, wider out | [ ] | [ ] | [ ] | [ ] | [ ] |
+| TNT, creeper, firework | [ ] | [ ] | [ ] | [ ] | [ ] |
+
+- [ ] Off is vanilla: no wound, no blood, no body.
+- [ ] Fire, drowning, hunger and poison leave no wound.
+
+## 3. Limbs
+
+- [ ] A limb with its bone cut hangs, points at the ground and sways. The next hit takes it off.
+- [ ] What came off lies as its own piece and bleeds.
+- [ ] Legs: a player is slowed, then crawls with both gone. A mob is slowed.
+- [ ] Main arm: the item drops, and can be picked up.
+- [ ] Healing closes wounds. At full health limbs are back, and speed, pose and attack damage are normal.
+
+## 4. Bodies
+
+- [ ] The body appears where the creature stood, facing the same way, with no second body beside it.
+- [ ] It falls the way it was struck, settles in about 3 seconds, and doesn't shake or sink into the ground.
+- [ ] On stairs, on a cliff's edge, against a wall, in water, and in a one block gap.
+- [ ] `ragdolls = "simple"` gives loose pieces, and `"off"` vanilla's death.
+- [ ] A strong killing cut through the middle leaves two halves.
+- [ ] The pool grows, stays on its block, and goes with the body.
+- [ ] Each creature in the README's table, once. A spider and a baby zombie bleed and die as usual.
+- [ ] A slim skin and a downloaded skin look right on a wounded player and on their body.
+
+## 5. Guns
+
+- [ ] A TaCZ port that runs on this build: which one, a pistol, a rifle, a sniper rifle, a rocket.
+- [ ] A bow with a gun in the other hand is still an arrow's wound.
+- [ ] A `[damage_types]` line changes another mod's damage as soon as the file is saved.
+
+## 6. Several players
+
+- [ ] Two clients, one on Extreme and one on Off, in the same fight: each sees their own setting, and neither errs.
+- [ ] One with ragdolls off sees vanilla's death while the other sees the body.
+- [ ] Both see the body come to rest in the same place.
+- [ ] A client that joins or walks up later sees wounds and bodies already there.
+- [ ] A client without the mod: note whether it can join, and what it sees.
+- [ ] Dedicated server: start, fight, stop, with no error in its log.
+
+## 7. Save and load
+
+- [ ] A wounded mob and a wounded player keep their wounds over a restart, and their slowness.
+- [ ] Bodies and chunks are gone after it.
+- [ ] A respawned player is whole.
+
+## 8. Load
+
+- [ ] Kill 50 mobs at once with TNT on Medium, then on Extreme. Note the tick time and frame rate.
+- [ ] Bodies never go past `max_bodies`, and none stay behind after `chunk_seconds`.

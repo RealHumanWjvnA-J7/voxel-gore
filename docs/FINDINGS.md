@@ -1,0 +1,61 @@
+# Findings: what Horizon gives this mod
+
+Pinned build: `66610a21ef0f07dd79a9c333f58d96a10c3b4186` (Minecraft 26.4.1, 2026-12-30), Rust 1.99.1.
+Read from that build's signed SDK (`surface.json`, the API source), its docs and its engine source.
+Nothing here was seen in a running game: Minecraft's assets could not be downloaded where this was written.
+
+## Pipeline
+
+`cargo horizon-mod new`, then `build`, on the untouched template: packs the `.hmod` and compiles a Linux
+library against the SDK. No mixin is used, so direct builds work and the tool calls the package portable.
+
+## Damage events
+
+| Need | Where it is | Limits |
+|---|---|---|
+| Final damage | `living_damage_post`, `container.health_damage()` | Runs inside the hit: the entity can't be written, so work waits for the end of the tick |
+| Attacker, striking entity | `HurtSource.causing`, `.direct` | Ids. `direct` is 0 when the source names none |
+| Weapon | `level.hit().causing()`, the main hand | Native only. `living_incoming_damage` and `living_death` also carry `weapon` |
+| Hit position | **Not in any damage event.** `HurtSource.position` is where the damage came from | See below |
+| Projectile hit position | `projectile_impact`, `at` | Only for the vanilla projectile families, and only with `hears_projectile_impacts` |
+| Direction | **Not given** | Projectile velocity, the attacker's eyes and view, or the source position |
+| Death | `living_death` | A player's death can come after the tick of the hit |
+
+So a projectile's place is exact, a player's melee hit is traced from their eyes, and a mob's blow, a fall or a
+blast is aimed at a likely part. The server doesn't know the animation, so it traces against the body at rest.
+
+## Physics
+
+There are no rigid bodies, joints or impulses. No physics crate (Rapier or other) is in the engine or its lock
+file. What exists: `LevelRef::collision_boxes`, `clip`, `fluid_height`, and entity velocity.
+
+Decision: jointed ragdolls with the mod's own solver (position based dynamics: real point joints with angle
+limits, friction, bounce, sleep) on `collision_boxes`. `ragdolls = "simple"` drops the joints for loose pieces.
+Pieces don't collide with each other or with entities.
+
+## Entities and drawing
+
+- `declare_general_entity` gives bodies and chunks real tracked entities; their drawing is replaced in
+  `render_non_living_pre`.
+- Attachments with `sync` reach clients that start tracking later, and save with the entity.
+- `HiddenParts` hides one model part; an entity layer draws in its place, in the model's own frame.
+- Posed parts are given for humanoid models only. Other bodies' legs are posed by this mod.
+- `bake_layer` gives the baked model, so textures come from the model the client really uses.
+- The server isn't told whether a skin uses slim arms.
+
+## TaCZ on Horizon
+
+There is no single port. Three public ones were read for ids and behaviour only; no code or asset is copied.
+
+| Port | How its hits arrive |
+|---|---|
+| `sivorytks/tacz-horizon` (id `tacz`) | Calls `hurt` with `tacz:bullet` or `tacz:bullet_ignore_armor`, but the repository has no data file for either type. The API answers false for an unregistered type, and the port then hurts again as `minecraft:arrow` or `minecraft:indirect_magic`. No direct entity, the shooter as attacker |
+| `Mathieumk2/tacz-horizon` (id `armes`) | Its own registered types, `armes:balle` and `armes:explosion` |
+| `dorfandiysoftware-glitch/TACZ-for-Horizon` (id `tacz_horizon`) | `minecraft:arrow` with no direct entity |
+
+A real arrow always names itself as the direct entity, so an "arrow" with an attacker and no direct entity is a
+gun's. No port passes calibre or hit position with the damage: calibre is inferred from the damage done, and the
+place from the shooter's view when the hit lands.
+
+`sivorytks/tacz-horizon` uses mixins, which ties it to its own pinned build (`c666da0`, Minecraft 26.3). It can't
+share an instance with this mod's pinned build until one of them moves.

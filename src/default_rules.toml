@@ -1,0 +1,46 @@
+# Voxel Gore: this world's rules. They decide what happens to bodies for everyone here.
+# How it looks (blood, particles, what is drawn) is each player's own: Options > Mods > Voxel Gore.
+# Saving this file applies it at once.
+
+# off, low, medium, high or extreme. Every option below that says "preset" takes its value from it.
+preset = "medium"
+
+# How deep hits go: 1 is medium's. 0 to 10.
+severity = "preset"
+# Limbs come off, and a killing blow can cut the body in two.
+dismemberment = "preset"
+# The chance (0 to 1) that a limb whose bone is cut hangs by its flesh instead of coming off.
+tendon_chance = "preset"
+# jointed, simple (loose pieces) or off (vanilla's death).
+ragdolls = "preset"
+# How hard blows throw bodies: 0 to 10.
+impulse = "preset"
+# How long bodies and chunks lie before they sink away.
+chunk_seconds = "preset"
+# The most bodies and chunks at once. A new one takes the oldest one's place.
+max_bodies = "preset"
+
+# The edge of a voxel in texels: 1 (fine) or 2 (coarse: cheaper, but limbs have no visible bone).
+voxel_size = 1
+# Hits past this many voxels in one tick wait for the next.
+voxels_per_tick = "preset"
+
+wounds_heal = true
+# A lost limb grows back once its owner is back at full health.
+limbs_regrow = true
+leg_loss_slows = true
+arm_loss_drops_item = true
+
+players = true
+passive_mobs = true
+hostile_mobs = true
+bosses = true
+
+# Other mods' damage. "id" = "class [depth [width [exit [impulse]]]]", where class is blade, blunt,
+# pierce, gun, blast or none, and the numbers multiply the class's own (impulse is in blocks a
+# second). An id may end in *.
+[damage_types]
+# "someguns:bullet" = "gun 1.5 1 2.5 8"
+
+[weapons]
+# "somemod:chainsaw" = "blade 1.5 1.5"
