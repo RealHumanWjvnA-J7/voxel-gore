@@ -23,19 +23,41 @@ mod state;
 mod voxel;
 
 use mod_api::*;
-use state::{Splash, Strike};
+use state::{Carry, Splash, Strike};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const ID: &str = "voxel_gore";
+const CARRY_KEY: &str = "carry";
 
 #[derive(Default)]
 struct Mod {
     server: Arc<server::Server>,
     client: Arc<client::Client>,
     strike: OnceLock<ToServer<Strike>>,
+    carry: OnceLock<ToServer<Carry>>,
+    /// The key is held since the last tick.
+    held: AtomicBool,
 }
 
 impl Mod {
+    /// Picks up the body this player looks at, or puts down the one they carry.
+    fn carry_key(&self, host: &mut dyn ClientHost) {
+        let mut pressed = false;
+        // A held key goes on giving clicks: only the first counts.
+        while host.consume_click(ID, CARRY_KEY) {
+            pressed = true;
+        }
+        let was = self.held.swap(host.is_down(ID, CARRY_KEY), Ordering::Relaxed);
+        if !pressed || was {
+            return;
+        }
+        let body = self.client.carried(host).or_else(|| self.client.struck(host));
+        if let (Some(body), Some(carry)) = (body, self.carry.get()) {
+            // A server without this mod has no bodies either.
+            let _ = carry.send(host, &Carry { body: body as i32 });
+        }
+    }
     fn rules(&self, config: &ConfigFile) {
         if config.mod_id != ID {
             return;
@@ -80,7 +102,7 @@ impl Hooks for Mod {
         let client = self.client.clone();
         let mut payloads = r.payload_handlers();
         // A player without the mod still joins; they see vanilla.
-        let mut view = payloads.registrar("2").optional();
+        let mut view = payloads.registrar("3").optional();
         let token = view.play_to_client_typed::<Splash>(
             PayloadId("voxel_gore:splash".into()),
             move |splash, cx| {
@@ -100,6 +122,21 @@ impl Hooks for Mod {
             },
         );
         let _ = self.strike.set(strike);
+        let server = self.server.clone();
+        let carry = view.play_to_server_typed::<Carry>(
+            PayloadId("voxel_gore:carry".into()),
+            move |_, cx| {
+                let player = cx.player().map_err(|e| format!("{e:?}"))?;
+                server.carry(player.uuid());
+                Ok(())
+            },
+        );
+        let _ = self.carry.set(carry);
+        r.register_key_mapping(
+            KeyRegistration::new(CARRY_KEY, "key.keyboard.n")
+                .label("voxel_gore.key.carry")
+                .context(KeyConflictContext::InGame),
+        );
         r.declare_service(&server::ROUNDS);
         let server = self.server.clone();
         r.provide_service(&server::ROUNDS, move || {
@@ -191,6 +228,7 @@ impl Hooks for Mod {
     }
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         self.client.tick(host);
+        self.carry_key(host);
     }
     /// A body on the ground is no target the game knows: a blow at one is this mod's own.
     fn interaction_key_mapping_triggered(

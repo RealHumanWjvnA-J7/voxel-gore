@@ -79,6 +79,12 @@ pub struct Strike {
     pub body: i32,
 }
 
+/// A player pressed the key to pick up `body`, or to put down what they carry.
+#[derive(Clone, Debug, PartialEq, PayloadCodec)]
+pub struct Carry {
+    pub body: i32,
+}
+
 /// What a ragdoll or chunk entity is made of, and how it started.
 #[derive(Clone, Debug)]
 pub struct Remains {
@@ -284,6 +290,8 @@ pub struct Motion {
     pub phase: Phase,
     /// Ticks the body has moved of itself.
     pub lived: u32,
+    /// The entity that carries it, the piece it holds and where on that.
+    pub held: Option<(u32, u8, V3)>,
     /// Each piece's pose, speed and spin.
     pub pieces: Vec<(Pose, V3, V3)>,
 }
@@ -293,18 +301,25 @@ impl Motion {
         Self {
             phase,
             lived: r.lived,
+            held: None,
             pieces: r.bodies.iter().map(piece).collect(),
         }
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Out::default();
         o.u8(match self.phase {
+            Phase::Moving if self.held.is_some() => 3,
             Phase::Moving => 0,
             Phase::Settled => 1,
             Phase::Sinking => 2,
         });
         if self.phase == Phase::Moving {
             o.u32(self.lived);
+            if let Some((by, piece, at)) = &self.held {
+                o.u32(*by);
+                o.u8(*piece);
+                at.iter().for_each(|v| o.f32(*v));
+            }
         }
         for (pose, vel, spin) in &self.pieces {
             pose.p.iter().chain(&pose.q.0).for_each(|v| o.f32(*v));
@@ -316,13 +331,15 @@ impl Motion {
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut i = In(bytes);
-        let phase = match i.u8()? {
-            0 => Phase::Moving,
+        let kind = i.u8()?;
+        let phase = match kind {
+            0 | 3 => Phase::Moving,
             1 => Phase::Settled,
             2 => Phase::Sinking,
             _ => return None,
         };
         let lived = if phase == Phase::Moving { i.u32()? } else { 0 };
+        let held = if kind == 3 { Some((i.u32()?, i.u8()?, i.v3()?)) } else { None };
         let mut pieces = Vec::new();
         while !i.0.is_empty() {
             if pieces.len() >= MAX_PIECES {
@@ -337,7 +354,9 @@ impl Motion {
             };
             pieces.push((Pose { p, q }, vel, spin));
         }
-        Some(Self { phase, lived, pieces })
+        let there = |h: &(u32, u8, V3)| usize::from(h.1) < pieces.len();
+        let held = held.filter(there);
+        Some(Self { phase, lived, held, pieces })
     }
 }
 
@@ -429,6 +448,11 @@ mod tests {
             assert_eq!((got.phase, got.pieces.len()), (phase, doll.bodies.len()));
             assert!(Motion::decode(&bytes[..bytes.len() - 1]).is_none());
         }
+        let mut carried = Motion::of(Phase::Moving, &doll);
+        carried.held = Some((8, 2, [0.25, -0.5, 0.0]));
+        assert_eq!(Motion::decode(&carried.encode()).unwrap().held, carried.held);
+        carried.held = Some((8, 200, [0.0; 3]));
+        assert_eq!(Motion::decode(&carried.encode()).unwrap().held, None);
         assert!(Motion::decode(&[]).is_none());
         assert!(Motion::decode(&[9]).is_none());
         let mut bad = Motion::of(Phase::Settled, &doll).encode();

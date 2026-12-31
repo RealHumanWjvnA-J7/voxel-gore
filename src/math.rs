@@ -193,6 +193,11 @@ impl Rng {
 }
 
 /// Where the ray from `o` along `d` enters and leaves the box, if it does.
+/// The way someone looks, from their yaw and pitch in degrees.
+pub fn looking([yaw, pitch]: [f32; 2]) -> V3 {
+    let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
+    [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()]
+}
 pub fn ray_box(o: V3, d: V3, min: V3, max: V3) -> Option<(f64, f64)> {
     let (mut near, mut far) = (f64::NEG_INFINITY, f64::INFINITY);
     for i in 0..3 {

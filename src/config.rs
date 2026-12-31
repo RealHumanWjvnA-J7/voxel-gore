@@ -48,6 +48,10 @@ pub struct Server {
     pub dismember: bool,
     /// Hits carve bodies that already lie.
     pub cut_bodies: bool,
+    /// Players shove bodies as they walk into them.
+    pub push_bodies: bool,
+    /// Players can pick bodies up.
+    pub carry_bodies: bool,
     pub hang_chance: f64,
     pub ragdolls: Ragdolls,
     pub impulse: f64,
@@ -76,6 +80,8 @@ impl Server {
             severity: preset.pick([0.0, 0.6, 1.0, 1.25, 1.75]),
             dismember: preset >= Preset::Medium,
             cut_bodies: true,
+            push_bodies: true,
+            carry_bodies: true,
             hang_chance: preset.pick([0.0, 0.0, 0.6, 0.5, 0.3]),
             ragdolls: if preset == Preset::Off {
                 Ragdolls::Off
@@ -188,6 +194,8 @@ impl Server {
             "severity" => self.severity = number(value, 0.0, 10.0)?,
             "dismemberment" => self.dismember = yes(value)?,
             "mutilate_bodies" => self.cut_bodies = yes(value)?,
+            "push_bodies" => self.push_bodies = yes(value)?,
+            "carry_bodies" => self.carry_bodies = yes(value)?,
             "tendon_chance" => self.hang_chance = number(value, 0.0, 1.0)?,
             "ragdolls" => {
                 self.ragdolls = match value {

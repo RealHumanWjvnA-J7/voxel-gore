@@ -227,6 +227,19 @@ mod tests {
             dismember: true,
         }
     }
+    #[test]
+    fn a_hand_keeps_hold_of_a_body_that_is_cut() {
+        let (l, parts, mut doll) = lying("minecraft:zombie");
+        let part = parts.pieces[2].part;
+        doll.grip(doll.bodies[2].pose.p);
+        let blow = down(&doll, &parts, part, round(40.0), 1.0);
+        let out = cut(&body(l, &parts, &doll), &blow).unwrap();
+        let new = doll.recut(l, &out.parts, &STAND, &out.from);
+        let hold = new.hold.unwrap();
+        assert_eq!(out.from[hold.piece], 2);
+        let slid = len(sub(new.held_at().unwrap(), doll.held_at().unwrap()));
+        assert!(slid < 0.3, "{slid}");
+    }
     fn count(a: &Assembly) -> usize {
         a.pieces.iter().map(|f| f.keep.count()).sum()
     }

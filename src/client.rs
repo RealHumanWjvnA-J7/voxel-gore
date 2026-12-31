@@ -7,12 +7,12 @@ use crate::blood::{Blood, Jet, bright, shade};
 use crate::config::{Client as Looks, HOST_DOUBLE, HOST_LIMP};
 use crate::damage::Class;
 use crate::gibs::{Block, Burst, Cord, Gibs, Hook, Kind, Mark, Spill, along};
-use crate::math::{Pose, Quat, Rng, V3, add, any_perp, cross, len, mul, norm_or, sub};
+use crate::math::{Pose, Quat, Rng, V3, add, any_perp, cross, len, looking, mul, norm_or, sub};
 use crate::mesh::{Paint, Quad, Skin, build, painted, skin_near, skin_of};
 use crate::model::{
     Category, Gait, PartDef, Role, SPECIES, Species, Tissue, category, species_index,
 };
-use crate::ragdoll::{Ragdoll, Stand};
+use crate::ragdoll::{Hold, Ragdoll, Stand};
 use crate::stain::{Ground, Spot, Wet};
 use crate::state::{MOTION, Motion, Phase, REMAINS, Remains, SINK_TICKS, Splash, WOUNDS};
 use crate::voxel::{Bits, BodyState, Layout};
@@ -117,6 +117,8 @@ struct Lying {
     /// How far each piece was off where the server's last key frame has it. It is drawn that far
     /// off still, less and less, so that it doesn't jump.
     drift: Vec<(V3, Quat)>,
+    /// The entity that carries it.
+    held: Option<u32>,
     /// Its make-up as the server sent it, by which a cut one is told.
     sent: Vec<u8>,
     /// The blood still in it that the ground will get.
@@ -598,16 +600,17 @@ impl Client {
         }
     }
 
+    /// The body this player carries.
+    pub fn carried(&self, host: &dyn ClientHost) -> Option<u32> {
+        let me = host.local_player()?.entity().id();
+        let s = self.scene();
+        s.lying.iter().find(|(_, l)| l.held == Some(me)).map(|(id, _)| *id)
+    }
     /// The nearest body or chunk in a player's reach that nothing stands before.
     pub fn struck(&self, host: &dyn ClientHost) -> Option<u32> {
         let player = host.local_player()?;
         let (eye, level) = (player.entity().eye_position(host)?, player.level(host)?);
-        let [yaw, pitch] = player.entity().rotation(host)?.map(|d| f64::from(d).to_radians());
-        let dir = [
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        ];
+        let dir = looking(player.entity().rotation(host)?);
         let living = host.living(player.entity());
         let reach = living
             .and_then(|l| l.attribute_value(host, "minecraft:entity_interaction_range"))
@@ -1114,6 +1117,7 @@ impl Scene {
                 texture: String::new(),
                 meshes: None,
                 drift: Vec::new(),
+                held: None,
                 sent: bytes,
                 owed: (voxels as f64 / fine * OWED * small).min(OWED_MOST),
                 mouths: Vec::new(),
@@ -1133,6 +1137,11 @@ impl Scene {
             return;
         }
         l.doll.lived = l.doll.lived.max(m.lived);
+        l.held = m.held.map(|h| h.0);
+        l.doll.hold = m.held.map(|(_, piece, at)| {
+            let piece = usize::from(piece);
+            Hold { piece, at, to: l.doll.bodies[piece].pose.apply(at) }
+        });
         if l.meshes.is_some() {
             let old = std::mem::take(&mut l.drift);
             let off = |i: usize| {
@@ -1200,6 +1209,10 @@ impl Scene {
     /// One tick of what moves and bleeds.
     fn advance(&mut self, host: &mut dyn ClientHost, looks: &Looks) {
         let level = host.local_player().and_then(|p| p.level(host));
+        // What this player walks into goes at once, not when the server has said so.
+        let me = host.local_player();
+        let my_id = me.map(|p| p.entity().id());
+        let me = me.and_then(|p| crate::server::walker(host, p.entity(), p));
         self.rng = self.rng.wrapping_add(1);
         let mut rng = Rng(self.rng);
         self.blood.most = looks.drops;
@@ -1225,6 +1238,18 @@ impl Scene {
             if l.phase == Phase::Moving
                 && let Some(level) = level
             {
+                let origin = l.remains.origin;
+                let by = l.held.and_then(|id| host.entity(id));
+                if let (Some(hold), Some(e)) = (&mut l.doll.hold, by)
+                    && let Some(hand) = crate::server::in_hand(host, e)
+                {
+                    hold.to = sub(hand, origin);
+                }
+                if let Some(me) = &me
+                    && l.held != my_id
+                {
+                    l.doll.shove(&me.from(origin));
+                }
                 crate::server::step(host, level, l.remains.origin, &mut l.doll);
             }
             let tissue = l.remains.layout.tissue;
@@ -1943,6 +1968,7 @@ mod tests {
             remains,
             doll,
             drift: Vec::new(),
+            held: None,
             phase: Phase::Settled,
             age: 100,
             texture: "skin".into(),
@@ -2052,6 +2078,7 @@ mod tests {
             },
             doll,
             drift: Vec::new(),
+            held: None,
             phase: Phase::Moving,
             age: 0,
             texture: String::new(),

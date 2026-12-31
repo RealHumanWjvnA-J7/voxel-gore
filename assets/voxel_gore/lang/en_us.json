@@ -80,6 +80,7 @@
   "voxel_gore.choice.rate.10": "10",
   "voxel_gore.choice.rate.5": "5",
   "voxel_gore.choice.rate.2": "2.5",
+  "voxel_gore.key.carry": "Pick up or put down a body",
   "entity.voxel_gore.remains": "Remains",
   "voxel_gore.problem.setting": "Setting %s was not registered: %s",
   "voxel_gore.problem.remains": "Bodies and chunks can't appear: %s",

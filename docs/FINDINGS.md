@@ -31,7 +31,8 @@ file. What exists: `LevelRef::collision_boxes`, `clip`, `fluid_height`, and enti
 
 Decision: jointed ragdolls with the mod's own solver (position based dynamics: real point joints with angle
 limits, friction, bounce, sleep) on `collision_boxes`. `ragdolls = "simple"` drops the joints for loose pieces.
-Pieces don't collide with each other or with entities.
+Pieces don't collide with each other. Players on foot shove them, by the player's box and `EntityRef::velocity`, and a
+player who carries one draws a point of it to their hand. The server decides both, and each client works them out ahead.
 
 ## Entities and drawing
 

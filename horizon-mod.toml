@@ -1,6 +1,6 @@
 id = "voxel_gore"
 name = "Voxel Gore"
-version = "0.5.0"
+version = "0.6.0"
 license = "MIT"
 description = "Bodies made of voxels: hits carve them, limbs come off, and the dead fall as ragdolls."
 authors = ["Voxel Gore contributors"]

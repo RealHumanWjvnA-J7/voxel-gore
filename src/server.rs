@@ -7,10 +7,10 @@ use crate::coat::coat;
 use crate::config::{Ragdolls, Server as Config};
 use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
-use crate::math::{Rng, V3, add, finite, len, mul, norm_or, sub};
+use crate::math::{Rng, V3, add, finite, len, looking, mul, norm_or, sub};
 use crate::model::{Role, SPECIES, category, species_index};
 use crate::nerve::Life;
-use crate::ragdoll::{Assembly, Ragdoll, Stand, assemble};
+use crate::ragdoll::{Assembly, Ragdoll, Stand, Walker, assemble};
 use crate::state::{
     MOTION, Motion, Phase, REMAINS, REMAINS_KIND, Remains, SINK_TICKS, Splash, WOUNDS,
 };
@@ -18,7 +18,7 @@ use crate::voxel::{BodyState, Layout};
 use mod_api::{
     AttributeModifier, AttributeOperation, EntityRef, EntitySpawn, Hand, Holder, HurtSource,
     Identifier, ItemStack, LevelRandomHost, LevelRef, LivingDamagePostEvent, LivingDeathEvent,
-    ClipBlock, ClipFluid, MainHand, MobCategory, ModifierLifetime, Pose as Stance, ServerHost,
+    ClipBlock, ClipFluid, MainHand, MobCategory, ModifierLifetime, PlayerRef, Pose as Stance, ServerHost,
     ServiceKey, SoundSource, SpawnBody, ToClient,
 };
 use std::collections::{HashMap, VecDeque};
@@ -38,6 +38,9 @@ const NEAR: f64 = 96.0;
 const STRIKE_EVERY: u64 = 4;
 /// Blasts and blows are measured against this health where nothing living takes them.
 const HEALTH: f64 = 20.0;
+/// How far before their eyes a player carries a body, and how far it may lag before it slips away.
+const CARRIED: f64 = 1.5;
+const SLIPS: f64 = 3.5;
 
 struct NotedHit {
     entity: u32,
@@ -95,6 +98,10 @@ struct Lying {
     phase: Phase,
     /// Ticks since it settled, then since it began to sink.
     age: u32,
+    /// Who carries it.
+    held: Option<EntityRef>,
+    /// Someone walks into it.
+    shoved: bool,
 }
 
 #[derive(Default)]
@@ -115,6 +122,7 @@ struct Noted {
     impacts: HashMap<u32, Impact>,
     joined: Vec<u32>,
     strikes: Vec<u128>,
+    carries: Vec<u128>,
     rounds: Vec<Round>,
     blasts: Vec<Blast>,
     /// The blast about to go off, whose radius only its start tells.
@@ -176,6 +184,13 @@ impl Server {
         let mut noted = lock(&self.noted);
         if noted.strikes.len() < QUEUE && !noted.strikes.contains(&player) {
             noted.strikes.push(player);
+        }
+    }
+    /// A player pressed the key to pick a body up, or to put it down.
+    pub fn carry(&self, player: u128) {
+        let mut noted = lock(&self.noted);
+        if noted.carries.len() < QUEUE && !noted.carries.contains(&player) {
+            noted.carries.push(player);
         }
     }
     pub fn fuse(&self, at: V3, radius: f64) {
@@ -283,6 +298,10 @@ impl Server {
             world.rounds(host, &config, &noted.rounds);
             world.arrows(host, &config);
             world.blasts(host, &config, &noted.blasts);
+        }
+        world.carry(host, &config, noted.carries);
+        if config.push_bodies {
+            world.shove(host);
         }
         world.move_remains(host, &config);
         if world.tick.is_multiple_of(HEAL_EVERY) {
@@ -685,7 +704,9 @@ impl World {
             return;
         }
         while self.lying.len() >= config.max_bodies {
-            let old = self.lying.remove(0);
+            // Not one out of somebody's hands, while there is another.
+            let old = self.lying.iter().position(|l| l.held.is_none());
+            let old = self.lying.remove(old.unwrap_or(0));
             old.entity.discard(host);
         }
         let mut doll = Ragdoll::new(remains.layout, &remains.parts, &remains.stand);
@@ -714,7 +735,91 @@ impl World {
             doll,
             phase: Phase::Moving,
             age: 0,
+            held: None,
+            shoved: false,
         });
+    }
+
+    /// The body or chunk a line meets first, and where from its origin.
+    fn first(
+        &self,
+        level: LevelRef,
+        from: V3,
+        dir: V3,
+        reach: f64,
+        only: Option<u32>,
+    ) -> Option<(usize, V3)> {
+        self.lying
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.level == level && l.phase != Phase::Sinking)
+            .filter(|(_, l)| only.is_none_or(|id| l.entity.id() == id))
+            .filter_map(|(i, l)| {
+                let (far, at) = l.body().meet(sub(from, l.remains.origin), dir, reach)?;
+                Some((far, i, at))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i, at)| (i, at))
+    }
+    /// Players take hold of what they look at, or let go; and what is held goes with its holder.
+    fn carry(&mut self, host: &mut dyn ServerHost, config: &Config, players: Vec<u128>) {
+        for uuid in players {
+            let Some(player) = host.player(uuid) else {
+                continue;
+            };
+            let e = player.entity();
+            if let Some(l) = self.lying.iter_mut().find(|l| l.held == Some(e)) {
+                l.let_go(host);
+                continue;
+            }
+            if !config.carry_bodies || !can_carry(host, e) {
+                continue;
+            }
+            let (Some(level), Some(eye), Some(dir)) =
+                (e.level(host), e.eye_position(host), e.view_vector(host))
+            else {
+                continue;
+            };
+            let reach = host
+                .living(e)
+                .and_then(|l| l.attribute_value(host, "minecraft:entity_interaction_range"))
+                .unwrap_or(3.0);
+            let reach = open_way(host, level, eye, dir, reach + 0.5);
+            let Some((i, at)) = self.first(level, eye, dir, reach, None) else {
+                continue;
+            };
+            let l = &mut self.lying[i];
+            if l.held.is_none() {
+                l.doll.grip(at);
+                (l.held, l.phase, l.age) = (Some(e), Phase::Moving, 0);
+                l.tell(host);
+            }
+        }
+        for l in &mut self.lying {
+            let Some(e) = l.held else { continue };
+            let hand = in_hand(host, e).map(|h| sub(h, l.remains.origin));
+            let there = config.carry_bodies && e.level(host) == Some(l.level) && can_carry(host, e);
+            match (hand.filter(|_| there), l.doll.held_at(), &mut l.doll.hold) {
+                // Caught behind something, it slips out of the hand.
+                (Some(hand), Some(at), Some(hold)) if len(sub(hand, at)) < SLIPS => hold.to = hand,
+                _ => l.let_go(host),
+            }
+        }
+    }
+    /// Players on foot take along the bodies in their way.
+    fn shove(&mut self, host: &dyn ServerHost) {
+        if self.lying.is_empty() {
+            return;
+        }
+        for p in host.players().server_players() {
+            let e = p.entity();
+            let (Some(level), Some(who)) = (e.level(host), walker(host, e, p)) else {
+                continue;
+            };
+            for l in &mut self.lying {
+                l.shoved |= l.level == level && l.held != Some(e) && l.shove(&who);
+            }
+        }
     }
 
     /// Carves the body or chunk a line meets first. Returns whether it met one.
@@ -726,18 +831,8 @@ impl World {
         blow: &Blow,
         only: Option<u32>,
     ) -> bool {
-        let first = self
-            .lying
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.level == level && l.phase != Phase::Sinking)
-            .filter(|(_, l)| only.is_none_or(|id| l.entity.id() == id))
-            .filter_map(|(i, l)| {
-                let from = sub(blow.from, l.remains.origin);
-                Some((l.body().meet(from, blow.dir, blow.reach)?.0, i))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((_, i)) = first else { return false };
+        let first = self.first(level, blow.from, blow.dir, blow.reach, only);
+        let Some((i, _)) = first else { return false };
         if !self.lying[i].cut(host, config, blow) {
             // Nothing is left of it.
             let gone = self.lying.remove(i);
@@ -919,7 +1014,12 @@ impl World {
                         (l.phase, l.age) = (Phase::Settled, 0);
                     }
                     // One that moves of itself strays sooner from what clients work out.
-                    let every = if l.doll.alive() { KEY_FRAME / 2 } else { KEY_FRAME };
+                    // So does one that is carried or walked into, which their own players do.
+                    let every = match std::mem::take(&mut l.shoved) {
+                        true => 3,
+                        false if l.doll.alive() || l.held.is_some() => KEY_FRAME / 2,
+                        false => KEY_FRAME,
+                    };
                     if asleep || l.doll.ticks.is_multiple_of(every) {
                         l.tell(host);
                     }
@@ -990,6 +1090,30 @@ fn tell(host: &mut dyn ServerHost, level: LevelRef, splash: &Splash) {
         // A player without the mod is simply not sent it.
         let _ = token.send_near(host, level, at, NEAR, None, splash);
     }
+}
+
+/// What someone who walks shoves bodies with. None for those who don't touch the ground they are over.
+/// Both sides use it.
+pub fn walker(host: &dyn mod_api::Host, e: EntityRef, p: PlayerRef) -> Option<Walker> {
+    let flies = p.abilities(host).is_some_and(|a| a.flying);
+    let on_foot = !flies
+        && e.is_alive(host) != Some(false)
+        && e.is_passenger(host) != Some(true)
+        && p.is_spectator(host) != Some(true);
+    let [lo, hi] = e.bounding_box(host).filter(|_| on_foot)?;
+    let vel = mul(e.velocity(host)?, 20.0);
+    Some(Walker { lo, hi, vel })
+}
+/// Where someone holds what they carry: before their chest. Both sides use it.
+pub fn in_hand(host: &dyn mod_api::Host, e: EntityRef) -> Option<V3> {
+    let dir = looking(e.rotation(host)?);
+    let scale = e.dimensions(host).map_or(1.0, |d| (d[1] / 1.8).clamp(0.3, 4.0));
+    let hand = add(mul(dir, CARRIED), [0.0, -0.35, 0.0]);
+    Some(add(e.eye_position(host)?, mul(hand, scale)))
+}
+fn can_carry(host: &dyn ServerHost, e: EntityRef) -> bool {
+    let player = host.living(e).and_then(|l| l.player(host));
+    e.is_alive(host) == Some(true) && player.is_some_and(|p| p.is_spectator(host) != Some(true))
 }
 
 /// One tick of `doll` against the level's blocks. False, with nothing moved, where they aren't
@@ -1081,6 +1205,21 @@ impl Lying {
         let first = self.doll.bodies.first()?;
         Some(add(self.remains.origin, first.pose.p))
     }
+    fn let_go(&mut self, host: &mut dyn ServerHost) {
+        (self.held, self.doll.hold) = (None, None);
+        self.tell(host);
+    }
+    /// `who`, in the level's own coordinates, walks. Whether this was in their way.
+    fn shove(&mut self, who: &Walker) -> bool {
+        let far = self.place().is_none_or(|p| len(sub(p, who.lo)) > 6.0);
+        if far || self.phase == Phase::Sinking || !self.doll.shove(&who.from(self.remains.origin)) {
+            return false;
+        }
+        if self.phase == Phase::Settled {
+            (self.phase, self.age) = (Phase::Moving, 0);
+        }
+        true
+    }
     /// Takes a blow. False when nothing is left of it after.
     fn cut(&mut self, host: &mut dyn ServerHost, config: &Config, blow: &Blow) -> bool {
         let origin = self.remains.origin;
@@ -1143,8 +1282,11 @@ impl Lying {
         true
     }
     fn tell(&self, host: &mut dyn ServerHost) {
-        let frame = Motion::of(self.phase, &self.doll).encode();
-        let _ = MOTION.set(host, Holder::Entity(self.entity.id()), frame);
+        let mut frame = Motion::of(self.phase, &self.doll);
+        if let (Some(e), Some(h)) = (self.held, self.doll.hold) {
+            frame.held = Some((e.id(), h.piece as u8, h.at));
+        }
+        let _ = MOTION.set(host, Holder::Entity(self.entity.id()), frame.encode());
         // The entity goes with its pieces, so it is tracked, lit and culled where they are.
         if let Some(b) = self.doll.bodies.first() {
             let at = add(self.remains.origin, b.pose.p);

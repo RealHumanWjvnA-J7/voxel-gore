@@ -4,7 +4,7 @@
 //! this is the mod's own small solver: position based dynamics with substeps (XPBD). A piece is a
 //! box with the mass and inertia of the voxels in it. A joint holds two pieces together at a
 //! point and limits how far they turn from rest. Pieces meet blocks at their corners; they don't
-//! meet each other or entities.
+//! meet each other. Someone who walks into them shoves them, and a hand can hold one of them.
 //!
 //! Both sides run it. The server's run decides; a client follows its key frames
 //! (`crate::state::Motion`).
@@ -209,6 +209,31 @@ struct Link {
 /// A block's collision box, `[min x, y, z, max x, y, z]`, as `LevelRef::collision_boxes` gives.
 pub type Solid = [f64; 6];
 
+/// A hand's grip on one piece: a point of the piece, in its own frame, and where the hand is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold {
+    pub piece: usize,
+    pub at: V3,
+    pub to: V3,
+}
+/// How fast a hand moves what it holds, blocks a second: faster than anyone sprints.
+const HAUL: f64 = 9.0;
+/// Someone on foot: their box, and how fast they go in blocks a second.
+#[derive(Clone, Copy, Debug)]
+pub struct Walker {
+    pub lo: V3,
+    pub hi: V3,
+    pub vel: V3,
+}
+impl Walker {
+    /// The same one, seen from `origin`.
+    pub fn from(&self, origin: V3) -> Self {
+        Self { lo: sub(self.lo, origin), hi: sub(self.hi, origin), vel: self.vel }
+    }
+}
+/// Slower than this they stand, and move nothing.
+const WALKS: f64 = 0.8;
+
 pub struct Ragdoll {
     pub bodies: Vec<Body>,
     links: Vec<Link>,
@@ -225,6 +250,7 @@ pub struct Ragdoll {
     feet: Vec<bool>,
     /// How much of its weight water carries: more than 1 floats.
     pub float: f64,
+    pub hold: Option<Hold>,
 }
 
 /// Where a body stood as it died: its model frame in the world, positions from the entity's own.
@@ -338,6 +364,7 @@ impl Ragdoll {
             lived: 0,
             limp: 0,
             float: 1.05,
+            hold: None,
         }
     }
 
@@ -384,6 +411,14 @@ impl Ragdoll {
             (b.vel, b.spin) = (old.vel, old.spin);
         }
         new.float = self.float;
+        // The hand keeps what the cut left nearest to it.
+        new.hold = self.hold.and_then(|h| {
+            let grip = self.bodies[h.piece].pose.apply(h.at);
+            let of = (0..from.len()).filter(|&i| from[i] == h.piece);
+            let near = |i: &usize| len(sub(new.bodies[*i].pose.p, grip));
+            let piece = of.min_by(|a, b| near(a).total_cmp(&near(b)))?;
+            Some(Hold { piece, at: new.nearest(piece, grip), to: h.to })
+        });
         new
     }
 
@@ -405,6 +440,63 @@ impl Ragdoll {
     /// The piece `i`'s own box, from its centre of mass, in blocks.
     pub fn hull(&self, i: usize) -> (V3, V3) {
         (self.bodies[i].lo, self.bodies[i].hi)
+    }
+    /// The point of piece `i` nearest to `p`, in the piece's own frame.
+    fn nearest(&self, i: usize, p: V3) -> V3 {
+        let b = &self.bodies[i];
+        let v = b.pose.unapply(p);
+        std::array::from_fn(|a| v[a].clamp(b.lo[a], b.hi[a]))
+    }
+    /// Takes hold of the piece at `p`.
+    pub fn grip(&mut self, p: V3) {
+        let off = |i: usize| len(sub(self.bodies[i].pose.apply(self.nearest(i, p)), p));
+        let piece = (0..self.bodies.len()).min_by(|a, b| off(*a).total_cmp(&off(*b)));
+        self.hold = piece.map(|piece| Hold { piece, at: self.nearest(piece, p), to: p });
+        self.wake();
+    }
+    /// Where the held point is.
+    pub fn held_at(&self) -> Option<V3> {
+        let h = self.hold?;
+        Some(self.bodies.get(h.piece)?.pose.apply(h.at))
+    }
+    pub fn wake(&mut self) {
+        (self.asleep, self.still, self.limp) = (false, 0, 0);
+    }
+    /// Someone walks into it: what is in their way goes along with them. Whether anything was.
+    pub fn shove(&mut self, who: &Walker) -> bool {
+        let go = [who.vel[0], 0.0, who.vel[2]];
+        if len(go) < WALKS {
+            return false;
+        }
+        let mid = mul(add(who.lo, who.hi), 0.5);
+        let mut met = false;
+        for b in &mut self.bodies {
+            // The box around the piece as it lies.
+            let c = b.pose.apply(mul(add(b.lo, b.hi), 0.5));
+            let half = mul(sub(b.hi, b.lo), 0.5);
+            let axes: [V3; 3] = std::array::from_fn(|a| {
+                b.pose.q.rotate(std::array::from_fn(|k| if k == a { half[a] } else { 0.0 }))
+            });
+            let wide = |a: usize| axes.iter().map(|x| x[a].abs()).sum::<f64>();
+            if (0..3).any(|a| c[a] + wide(a) <= who.lo[a] || c[a] - wide(a) >= who.hi[a]) {
+                continue;
+            }
+            let aside = [c[0] - mid[0], 0.0, c[2] - mid[2]];
+            // Ahead of them, and a little to the side it already is on. What is behind stays.
+            if dot(aside, go) < 0.0 {
+                continue;
+            }
+            let n = norm_or(add(norm_or(go, [0.0; 3]), aside), [0.0, 1.0, 0.0]);
+            let lacks = dot(go, n) - dot(b.vel, n);
+            if lacks > 0.0 {
+                b.vel = add(b.vel, mul(n, lacks));
+            }
+            met = true;
+        }
+        if met {
+            self.wake();
+        }
+        met
     }
     /// Pushes only what is near `at`: the rest of a lying body stays put.
     pub fn nudge(&mut self, at: V3, impulse: V3) {
@@ -453,6 +545,9 @@ impl Ragdoll {
             }
             _ => Effort::default(),
         };
+        if self.hold.is_some() {
+            (self.limp, self.still) = (0, 0);
+        }
         self.lived += u32::from(alive);
         self.limp += u32::from(!alive);
         let limp = self.limp;
@@ -467,6 +562,9 @@ impl Ragdoll {
             1.0
         } else if slow && self.touched {
             12.0 + f64::from(limp) * 0.4 + f64::from(limp.saturating_sub(60)) * 1.5
+        } else if self.hold.is_some() {
+            // It dangles, and doesn't swing for ever.
+            3.0
         } else {
             0.0
         };
@@ -517,8 +615,12 @@ impl Ragdoll {
             for d in effort.drives.iter().flatten() {
                 self.drive(d, h);
             }
-            for l in 0..self.links.len() {
-                self.solve_link(l);
+            self.haul(h);
+            // One piece in a hand carries the weight of all: its joints take more goes to hold.
+            for _ in 0..if self.hold.is_some() { 4 } else { 1 } {
+                for l in 0..self.links.len() {
+                    self.solve_link(l);
+                }
             }
             let mut touched = false;
             for ((b, foot), near) in self.bodies.iter_mut().zip(&mut self.feet).zip(&near) {
@@ -565,7 +667,7 @@ impl Ragdoll {
         if !calm {
             self.bodies.iter_mut().for_each(|b| b.mark = b.pose);
         }
-        self.still = if calm && !alive { self.still + 1 } else { 0 };
+        self.still = if calm && !alive && self.hold.is_none() { self.still + 1 } else { 0 };
         self.asleep = !sound || self.still >= REST_TICKS || limp >= MAX_TICKS;
         if self.asleep {
             self.bodies.iter_mut().for_each(|b| {
@@ -600,6 +702,21 @@ impl Ragdoll {
         self.bodies[d.b].turn(turn);
         if let Some(a) = d.a {
             self.bodies[a].turn(mul(turn, -1.0));
+        }
+    }
+
+    /// Moves the held point towards the hand.
+    fn haul(&mut self, h: f64) {
+        let Some(hold) = self.hold else { return };
+        let Some(b) = self.bodies.get_mut(hold.piece) else {
+            return;
+        };
+        let r = b.pose.q.rotate(hold.at);
+        let step = limit(mul(sub(hold.to, add(b.pose.p, r)), 0.3), HAUL * h);
+        let d = len(step);
+        if d > 1e-7 {
+            let w = b.point_mass(r, mul(step, 1.0 / d));
+            b.push(r, mul(step, 1.0 / w.max(1e-9)));
         }
     }
 
@@ -985,6 +1102,58 @@ mod tests {
         settle(&mut r, &solids);
         for b in &r.bodies {
             assert!(b.pose.p[2] < 3.1, "a piece is at {:?}", b.pose.p);
+        }
+    }
+    /// Someone who walks along x at `speed` for `ticks`, from `x`.
+    fn walk(r: &mut Ragdoll, x: f64, speed: f64, ticks: usize) -> bool {
+        let mut met = false;
+        for t in 0..ticks {
+            let x = x + speed * TICK * t as f64;
+            let (lo, hi) = ([x - 0.3, 0.0, -0.3], [x + 0.3, 1.8, 0.3]);
+            met |= r.shove(&Walker { lo, hi, vel: [speed, 0.0, 0.0] });
+            r.tick(&floor(), |_| false);
+        }
+        met
+    }
+    #[test]
+    fn walking_into_a_body_moves_it() {
+        for kind in ["minecraft:zombie", "minecraft:cow", "minecraft:chicken"] {
+            let (l, b) = body(kind);
+            let mut r = Ragdoll::new(l, &assemble(l, &b, true), &STAND);
+            r.strike([0.0, 1.0, 0.0], [0.5, 0.0, 0.5], 0.0);
+            settle(&mut r, &floor());
+            let from = r.middle().0;
+            assert!(!walk(&mut r, from[0] - 0.2, 0.0, 5) && r.asleep, "{kind}: standing there");
+            assert!(walk(&mut r, from[0] - 2.5, 4.3, 25), "{kind}");
+            settle(&mut r, &floor());
+            let moved = r.middle().0[0] - from[0];
+            assert!((0.3..5.0).contains(&moved), "{kind} went {moved}");
+            assert!(r.gap() < 0.1 && lowest(&r) > -0.06, "{kind}");
+        }
+    }
+    #[test]
+    fn a_held_body_hangs_from_the_hand_and_falls_when_let_go() {
+        for kind in ["minecraft:zombie", "minecraft:cow", "minecraft:chicken"] {
+            let (l, b) = body(kind);
+            let mut r = Ragdoll::new(l, &assemble(l, &b, true), &STAND);
+            r.strike([0.0, 1.0, 0.0], [0.5, 0.0, 0.5], 0.0);
+            settle(&mut r, &floor());
+            r.grip(r.bodies[0].pose.p);
+            let mut far: f64 = 0.0;
+            for t in 0..400 {
+                // Carried about at a sprint, once it is up.
+                let along = f64::from((t - 40i32).max(0)) * TICK * 5.6;
+                r.hold.as_mut().unwrap().to = [2.0 * along.sin(), 1.6, 2.0 * along.cos()];
+                r.tick(&floor(), |_| false);
+                far = far.max(r.gap());
+            }
+            let hand = r.hold.unwrap().to;
+            let off = len(sub(r.held_at().unwrap(), hand));
+            assert!(off < 0.6, "{kind}: {off} from the hand");
+            assert!(far < 0.15 && !r.asleep, "{kind}: {far} apart");
+            r.hold = None;
+            settle(&mut r, &floor());
+            assert!(r.middle().0[1] < 0.8 && lowest(&r) > -0.06, "{kind}");
         }
     }
     #[test]

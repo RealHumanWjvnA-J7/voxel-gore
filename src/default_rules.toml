@@ -11,6 +11,10 @@ severity = "preset"
 dismemberment = "preset"
 # Blades, arrows, bullets and blasts go on cutting up bodies that already lie on the ground.
 mutilate_bodies = true
+# Players shove bodies and chunks along as they walk into them.
+push_bodies = true
+# Players can pick up bodies and chunks with a key, and put them down with it (Options > Controls > Voxel Gore).
+carry_bodies = true
 # The chance (0 to 1) that a limb whose bone is cut hangs by its flesh instead of coming off.
 tendon_chance = "preset"
 # jointed, simple (loose pieces) or off (vanilla's death).

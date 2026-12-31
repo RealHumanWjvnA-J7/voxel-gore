@@ -22,6 +22,8 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   the skin breaks.
 - **Chunks, brains and guts.** What a hit takes out flies: bits of flesh, chips of bone, and brain that sticks to walls
   and slides down. An opened belly lets its guts hang out, and a body cut in two is held together by them until they tear.
+- **Bodies can be moved.** Walk into a body or a chunk and it is shoved along. Look at one and press **N** to pick it up by
+  the part you look at: the rest dangles. Press N again to put it down. The key is under Options > Controls.
 - **The dead can be cut up.** Blades, arrows, bullets and blasts go on carving bodies on the ground, and take pieces off.
 - **Blasts** tear craters and limbs off. A deadly one leaves a body in pieces.
 - **Ragdolls.** Up to 24 rigid pieces on ball joints with limits, thrown by the killing blow. They fall, bounce,
@@ -79,7 +81,7 @@ keeps the preset's value and is named in the console.
 | `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
 
 Not set by the preset: `double_detail` (`false`), `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
-`arm_loss_drops_item`, `mutilate_bodies`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
+`arm_loss_drops_item`, `mutilate_bodies`, `push_bodies`, `carry_bodies`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
 
 ## Each player's looks
 
