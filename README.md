@@ -3,8 +3,8 @@
 A native mod for [Horizon](https://github.com/horizon-rust/horizon) (Minecraft in Rust). Bodies are made of
 voxels: hits carve them where they land, limbs hang by their flesh and come off, and the dead fall as ragdolls.
 
-> **Not yet played.** It builds against the real SDK and its logic is tested, but it was written without a running
-> game. Work through [the in-game checklist](docs/TESTING.md) before you rely on it.
+> **Early.** It is tested and builds against the real SDK, but it is written without a running game: what it looks and
+> feels like is only known from players' reports. [The in-game checklist](docs/TESTING.md) says what to look for.
 
 Pinned to Horizon `66610a2` (Minecraft 26.4.1, 2026-12-30). It uses the mod API alone: no mixins, no other crates.
 What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md).
@@ -16,6 +16,9 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   wider, blasts tear craters.
 - **Dismemberment.** Cut a limb's bone and it hangs. Hit it again and it comes off as a thing of its own. A killing
   blow can cut the trunk or head apart.
+- **Blood.** Hits burst. Then the wound itself sprays in beats, weakens to a trickle, and an open stump keeps
+  dripping. Drops fall, streak, stain what they land on, and run down walls.
+- **Blasts** tear craters and limbs off. A deadly one leaves a body in pieces.
 - **Ragdolls.** Up to 24 rigid pieces on ball joints with limits, thrown by the killing blow. They fall, bounce,
   float, settle, lie in a pool of blood, and sink away.
 - **Consequences.** Lost legs slow you, and a player without legs crawls. Losing the main arm drops what it held and
@@ -67,9 +70,10 @@ Not set by the preset: `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_
 
 | Setting | Off | Low | **Medium** | High | Extreme |
 |---|---|---|---|---|---|
-| Blood particles for a hit worth full health | 0 | 12 | **30** | 60 | 120 |
+| Blood drops for a hit worth full health | 0 | 25 | **70** | 130 | 260 |
+| Most drops in the air, and most stains | 0 | 200 | **500** | 900 | 1600 |
 | Droplet size | 0 | 0.8 | **1** | 1.15 | 1.4 |
-| Pools | no | no | **yes** | yes | yes |
+| Pools and stains | no | no | **yes** | yes | yes |
 | Wounds, ragdolls | no | yes | **yes** | yes | yes |
 | Dismemberment | no | no | **yes** | yes | yes |
 | Most bodies drawn | 0 | 8 | **20** | 40 | 96 |
@@ -90,7 +94,7 @@ Any gun mod works to some degree, in this order:
 
 | TaCZ port | Its hits are known by | Checked |
 |---|---|---|
-| [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) | `tacz:bullet*`, or `minecraft:arrow` / `minecraft:indirect_magic` with no direct entity and a `tacz:` gun in hand | Read in its source. Pinned to an older build with mixins, so it **can't run beside this mod's pinned build** |
+| [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) | `tacz:bullet*`, or `minecraft:arrow` / `minecraft:indirect_magic` with no direct entity and a `tacz:` gun in hand | Read in its source. 0.1.1 is pinned to Horizon `c666da0`; it needs repinning to `66610a2` to run beside this mod |
 | [Mathieumk2/tacz-horizon](https://github.com/Mathieumk2/tacz-horizon) | `armes:balle`, `armes:explosion` | Read in its source |
 | [dorfandiysoftware-glitch/TACZ-for-Horizon](https://github.com/dorfandiysoftware-glitch/TACZ-for-Horizon) | `minecraft:arrow` with no direct entity | Read in its source |
 
@@ -111,6 +115,8 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **Armour** goes with a lost limb as a whole slot: losing one arm hides the chestplate.
 - **Looks.** A wounded part loses the skin's outer layer. Wounded pigs, cows and chickens show the temperate
   texture; villagers, sheep and the undead lose overlays such as clothes and wool on that part.
+- **Resource packs with their own mob models** (Fresh Animations and the like, `.jem` files) keep their head, eyes and
+  all, so on a living creature head wounds are painted on it rather than cut into it.
 - **Voxel size 2** has no visible bone in limbs, and so no hanging limbs.
 - **Ragdolls** start from the standing pose, not the one the creature died in.
 
@@ -132,7 +138,7 @@ A respawned player is whole.
   ragdoll, about 130 for one large blast. So 32 bodies moving at once is about 2.5 ms of a 50 ms tick, and 128 about
   10 ms. Settled bodies cost next to nothing.
 - Nothing is carved or simulated with no player within 96 blocks.
-- The caps are `max_bodies`, `voxels_per_tick`, 24 pieces a body, 400 particles a hit and 6 bodies meshed a tick.
+- The caps are `max_bodies`, `voxels_per_tick`, 24 pieces a body, 600 drops a hit and 6 bodies meshed a tick.
   Reading blocks allocates once a tick for each moving body, because the API returns a list.
 
 ## Work on it
@@ -164,6 +170,7 @@ cargo horizon-mod build
 | `ragdoll.rs` | The solver |
 | `state.rs` | What is sent and saved |
 | `server.rs`, `client.rs`, `mesh.rs` | The two halves, and turning voxels into quads |
+| `blood.rs` | Drops and stains |
 | `config.rs` | Both sets of options |
 
 MIT. Written from scratch: no code, asset or texture of another mod is in it.

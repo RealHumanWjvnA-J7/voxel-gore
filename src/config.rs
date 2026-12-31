@@ -241,6 +241,8 @@ pub struct Client {
     /// Blood particles for a hit worth all of the victim's health.
     pub particles: f64,
     pub particle_size: f32,
+    /// The most drops in the air, and the most stains.
+    pub drops: usize,
     pub pools: bool,
     pub wounds: bool,
     pub dismember: bool,
@@ -316,8 +318,9 @@ impl Client {
         Self {
             preset,
             blood,
-            particles: preset.pick([0.0, 12.0, 30.0, 60.0, 120.0]) * number("blood.amount"),
+            particles: preset.pick([0.0, 25.0, 70.0, 130.0, 260.0]) * number("blood.amount"),
             particle_size: (preset.pick([0.0, 0.8, 1.0, 1.15, 1.4]) * number("blood.size")) as f32,
+            drops: preset.pick([0, 200, 500, 900, 1600]),
             pools: over("blood.pools", preset >= Preset::Medium),
             wounds: over("body.wounds", preset != Preset::Off),
             dismember: over("body.dismemberment", preset >= Preset::Medium),

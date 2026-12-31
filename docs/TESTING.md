@@ -1,6 +1,6 @@
 # In-game checklist
 
-None of this has been done yet. Use a creative world on the pinned build, mobs in the open on flat ground, and keep
+Mostly not done yet. Use a creative world on the pinned build, mobs in the open on flat ground, and keep
 the console in view: the mod's lines start with `[voxel_gore]`.
 
 ## 1. First look
@@ -51,6 +51,16 @@ Set the same preset in the rules file and the settings page. In each cell, check
 - [ ] The pool grows, stays on its block, and goes with the body.
 - [ ] Each creature in the README's table, once. A spider and a baby zombie bleed and die as usual.
 - [ ] A slim skin and a downloaded skin look right on a wounded player and on their body.
+
+## 4b. Blood
+
+- [ ] A hit bursts where it lands, visibly outside the body.
+- [ ] A deep wound goes on spraying in beats, then drips. The spray leaves the wound as the creature walks and turns.
+- [ ] Drops stain floors and walls, and run down walls. Stains fade after about 45 seconds.
+- [ ] Blood at night and in a cave is dark, not glowing.
+- [ ] Skeletons and golems give chips, and leave no stain.
+- [ ] A creature killed by TNT or a creeper is missing chunks, and usually limbs.
+- [ ] With a pack such as Fresh Animations, a zombie hit in the head keeps its eyes.
 
 ## 5. Guns
 

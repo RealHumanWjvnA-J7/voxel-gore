@@ -238,14 +238,14 @@ pub fn carve(layout: &Layout, body: &mut BodyState, hit: &Hit, limits: &Limits) 
         }
         Class::Blast => {
             // Craters over the side that faces the blast.
-            for _ in 0..(2.0 + 9.0 * r) as usize {
+            for _ in 0..(3.0 + 6.0 * r) as usize {
                 let across = mul(rng.dir(), 9.0);
                 let from = add(sub(at, mul(hit.dir, 40.0)), across);
                 spots.extend(trace(layout, body, from, hit.dir).map(|(_, at)| at));
             }
             bruise = 2.5;
             Shape::Ball {
-                r: (1.1 + 2.6 * r) * w.width,
+                r: (1.3 + 1.7 * r) * w.width,
             }
         }
         Class::None => return None,
@@ -269,6 +269,22 @@ pub fn carve(layout: &Layout, body: &mut BodyState, hit: &Hit, limits: &Limits) 
                 }
                 if len(v) <= bruise {
                     body.parts[pi].hurt.set(i, true);
+                }
+            }
+        }
+    }
+    if w.class == Class::Blast && limits.dismember {
+        // A blast tears limbs off at the joint, and the head too once it kills.
+        let chance = if hit.lethal { 0.3 + 0.6 * r } else { r - 0.45 };
+        for (p, state) in layout.parts.iter().zip(&mut body.parts) {
+            let torn = match p.def.role {
+                Role::Torso => false,
+                Role::Head => hit.lethal && rng.unit() < chance * 0.6,
+                _ => rng.unit() < chance,
+            };
+            if torn {
+                for i in (0..p.len()).filter(|&i| p.slice(i) == 0) {
+                    state.gone.set(i, true);
                 }
             }
         }
@@ -591,6 +607,26 @@ mod tests {
         };
         assert!(open(0) > 0);
         assert!(open(3) > open(0), "{} then {}", open(0), open(3));
+    }
+    #[test]
+    fn a_deadly_blast_leaves_a_body_in_pieces() {
+        let z = zombie();
+        let (mut torn, mut gone) = (0, 0);
+        for seed in 0..40 {
+            let mut b = BodyState::whole(z);
+            let h = Hit {
+                seed,
+                lethal: true,
+                ..front(Class::Blast, 0.0, 6.0, 1.0)
+            };
+            let o = carve(z, &mut b, &h, &LIMITS).unwrap();
+            torn += usize::from(!o.off.is_empty());
+            gone += b.gone();
+        }
+        assert!(torn >= 34, "{torn} of 40 lost a limb");
+        // What flew off as chunks is counted here too.
+        let share = gone as f64 / 40.0 / z.voxels() as f64;
+        assert!((0.3..0.75).contains(&share), "{share} of it gone");
     }
     #[test]
     fn an_arrow_leaves_a_narrow_hole() {

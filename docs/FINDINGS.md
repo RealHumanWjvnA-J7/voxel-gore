@@ -35,8 +35,10 @@ Pieces don't collide with each other or with entities.
 
 ## Entities and drawing
 
-- `declare_general_entity` gives bodies and chunks real tracked entities; their drawing is replaced in
-  `render_non_living_pre`.
+- `declare_general_entity` gives bodies and chunks real tracked entities. **A registered renderer is required**: the docs
+  say `render_non_living_pre` hears of a mod's own general entities, but the engine skips every one without a renderer
+  (`general_entity_geometry` returns early), so the hook alone draws nothing. 0.1.0 had invisible ragdolls for it.
+- Clients cull a general entity by its declared size. `set_render_bounding_box` doesn't reach them.
 - Attachments with `sync` reach clients that start tracking later, and save with the entity.
 - `HiddenParts` hides one model part; an entity layer draws in its place, in the model's own frame.
 - Posed parts are given for humanoid models only. Other bodies' legs are posed by this mod.

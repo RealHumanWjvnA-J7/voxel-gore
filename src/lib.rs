@@ -4,6 +4,7 @@
 //! rest is plain logic with no game in it: which bodies there are ([`model`]), their voxels
 //! ([`voxel`]), what a hit is ([`damage`]) and does ([`carve`]), and how pieces fall
 //! ([`ragdoll`]).
+mod blood;
 mod carve;
 mod client;
 mod config;
@@ -56,8 +57,10 @@ impl Hooks for Mod {
         let declared = r.declare_general_entity(
             "remains",
             GeneralEntityCategory::Misc,
-            0.5,
-            0.5,
+            // Clients cull by this size, so it holds a body lying full length. Nothing collides
+            // with it, and the crosshair goes through.
+            4.0,
+            2.0,
             GeneralSavePolicy::NoSave,
             false,
             6,
@@ -206,17 +209,22 @@ impl Hooks for Mod {
     fn render_worn_equipment(&self, _: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>) {
         self.client.worn(event.entity, event.equipment);
     }
-    fn render_non_living_pre(
+    fn register_entity_renderers(
+        &self,
+        _: &RegistrationContext,
+        event: &mut RegisterEntityRenderersEvent<'_>,
+    ) {
+        let bodies = Arc::new(client::Bodies(self.client.clone()));
+        event.renderers.register(state::REMAINS_KIND.into(), bodies);
+    }
+    fn submit_custom_geometry(
         &self,
         _: &dyn ClientHost,
-        event: &mut RenderNonLivingPreEvent<'_>,
-    ) -> Flow {
-        if event.kind != state::REMAINS_KIND {
-            return Flow::Continue;
-        }
+        event: &mut SubmitCustomGeometryEvent<'_>,
+    ) {
+        let view = event.view;
         self.client
-            .remains(event.entity.id, event.entity.partial, event.draw);
-        Flow::Cancel
+            .blood(view.camera, view.partial_tick, event.draw);
     }
 }
 

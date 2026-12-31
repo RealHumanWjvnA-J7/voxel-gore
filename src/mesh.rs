@@ -223,6 +223,62 @@ pub fn build(
     }
 }
 
+/// The wounds of a part drawn over the game's own model, for a model a resource pack reshaped: its
+/// eyes or jaw may be parts of their own, which hiding the part would take away. What is gone from
+/// the surface shows as what lies behind it, darker the deeper the hole.
+pub fn painted(
+    layout: &Layout,
+    part: usize,
+    gone: &Bits,
+    hurt: &Bits,
+    skin: Option<&Skin>,
+    out: &mut Vec<Quad>,
+) {
+    let p = &layout.parts[part];
+    let g = &p.grids[0];
+    let fit = skin.and_then(|s| s.0[part][0].as_ref());
+    let mut mask: Vec<Option<(Paint, bool)>> = Vec::new();
+    for f in 0..6 {
+        let (axis, up) = (f / 2, f % 2 == 1);
+        let [s, t] = plane(axis);
+        let (ns, nt) = (g.n[s], g.n[t]);
+        mask.clear();
+        mask.resize(ns * nt, None);
+        for j in 0..nt {
+            for i in 0..ns {
+                let at = |deep: usize| {
+                    let mut c = [0; 3];
+                    let layer = if up { g.n[axis] - 1 - deep } else { deep };
+                    (c[axis], c[s], c[t]) = (layer, i, j);
+                    g.index(c)
+                };
+                if !gone.get(at(0)) {
+                    continue;
+                }
+                let floor = (1..g.n[axis]).find(|&d| !gone.get(at(d)));
+                let paint = match floor.map(|d| p.mats[at(d)]) {
+                    Some(Mat::Bone) => Paint::Bone,
+                    Some(Mat::Skin) if layout.tissue.solid() => Paint::Bone,
+                    Some(Mat::Skin | Mat::Flesh) => Paint::Flesh,
+                    Some(Mat::Organ) | None => Paint::Organ,
+                };
+                let deep = floor.is_none_or(|d| d > 2) || hurt.get(at(0));
+                mask[i + j * ns] = Some((paint, deep));
+            }
+        }
+        let plane_at = if up { g.n[axis] } else { 0 };
+        merge(&mut mask, ns, nt, |lo, hi, (paint, deep)| {
+            let mut q = quad(
+                layout, g, fit, axis, up, plane_at, lo, hi, paint, deep, None,
+            );
+            for c in &mut q.corners {
+                c[axis] += if up { 0.12 } else { -0.12 };
+            }
+            out.push(q);
+        });
+    }
+}
+
 /// Covers the mask's cells with rectangles of one look, at most 16 long.
 fn merge<K: Copy + PartialEq>(
     mask: &mut [Option<K>],
@@ -405,6 +461,22 @@ pub mod tests {
         // The body's own 352 texels, and the walls of a hole 2 deep.
         let total: f64 = out.iter().map(area).sum();
         assert!((total - (352.0 + 8.0)).abs() < 1e-6, "{total}");
+    }
+    #[test]
+    fn a_painted_wound_lies_on_the_surface_and_shows_what_is_behind() {
+        let z = zombie();
+        let p = &z.parts[1];
+        let g = &p.grids[0];
+        let mut gone = Bits::new(p.len());
+        gone.set(g.index([3, 3, 0]), true);
+        let mut out = Vec::new();
+        painted(z, 1, &gone, &Bits::new(p.len()), None, &mut out);
+        assert_eq!(out.len(), 1);
+        // Behind the skin of the face is the skull.
+        assert_eq!(out[0].paint, Paint::Bone);
+        assert!(out[0].corners.iter().all(|c| (c[2] + 4.12).abs() < 1e-9));
+        assert_eq!(area(&out[0]), 1.0);
+        assert!(normal(&out[0])[2] < 0.0);
     }
     #[test]
     fn bruises_are_drawn_apart() {
