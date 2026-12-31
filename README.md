@@ -32,8 +32,9 @@ creature whose model a resource pack reshapes: its wounds aren't drawn, and the 
 
 ## Install
 
-Both the server and the players need it. Install `voxel_gore.hmod` from the launcher's Mods page, or build it from
-this folder:
+Both the server and the players need it. In the launcher's Mods page, paste this repository's link under **Add a
+native mod from GitHub**, then build. The instance must be on the pinned Horizon build or one the mod still fits.
+Or build it from a copy of this folder:
 
 ```sh
 horizon-launcher native-build . --instance "My Instance" --trust-native-code
