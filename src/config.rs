@@ -51,6 +51,8 @@ pub struct Server {
     pub hang_chance: f64,
     pub ragdolls: Ragdolls,
     pub impulse: f64,
+    /// How long a body whose brain is whole goes on moving of itself, in seconds. 0 is limp.
+    pub struggle: f64,
     pub chunk_seconds: u32,
     pub max_bodies: usize,
     pub voxel_size: u8,
@@ -81,6 +83,7 @@ impl Server {
                 Ragdolls::Jointed
             },
             impulse: preset.pick([0.0, 0.8, 1.0, 1.2, 1.7]),
+            struggle: preset.pick([0.0, 4.0, 6.0, 8.0, 11.0]),
             chunk_seconds: preset.pick([0, 15, 30, 60, 120]),
             max_bodies: preset.pick([0, 12, 32, 64, 128]),
             voxel_size: 1,
@@ -111,6 +114,10 @@ impl Server {
     pub fn voxels(&self) -> u8 {
         let double = self.double_detail || HOST_DOUBLE.load(Ordering::Relaxed);
         self.voxel_size - u8::from(double)
+    }
+    /// How long bodies struggle, unless the player who hosts the world wants them limp.
+    pub fn struggles(&self) -> f64 {
+        if HOST_LIMP.load(Ordering::Relaxed) { 0.0 } else { self.struggle }
     }
 
     /// Reads the config file's text. What can't be read keeps the preset's value and is named in
@@ -191,6 +198,7 @@ impl Server {
                 }
             }
             "impulse" => self.impulse = number(value, 0.0, 10.0)?,
+            "struggle_seconds" => self.struggle = number(value, 0.0, 60.0)?,
             "chunk_seconds" => self.chunk_seconds = number(value, 0.0, 3600.0)? as u32,
             "max_bodies" => self.max_bodies = number(value, 0.0, 512.0)? as usize,
             "voxel_size" => {
@@ -247,6 +255,8 @@ fn split_pair(line: &str) -> Option<(String, String)> {
 /// Double detail on this process's own settings page. A world played alone or opened to friends is
 /// run by the same process, so there it counts as a rule; a dedicated server has no such page.
 pub static HOST_DOUBLE: AtomicBool = AtomicBool::new(false);
+/// The same for bodies that don't struggle.
+pub static HOST_LIMP: AtomicBool = AtomicBool::new(false);
 
 /// The file each world starts with.
 pub const DEFAULT_TEXT: &str = include_str!("default_rules.toml");
@@ -260,11 +270,25 @@ pub struct Client {
     /// Blood particles for a hit worth all of the victim's health.
     pub particles: f64,
     pub particle_size: f32,
-    /// The most drops in the air, and the most stains.
+    /// The most drops in the air, and the most block faces with blood on them.
     pub drops: usize,
+    pub faces: usize,
+    /// Cells of blood along a block's side.
+    pub cells: i32,
+    /// Ticks between two steps of its flow.
+    pub every: u32,
+    /// Ticks it stays, or 0 for good.
+    pub stays: u32,
+    /// Multiplies the bits a wound throws out; 0 is none.
+    pub gibs: f64,
+    pub most_gibs: usize,
+    pub gibs_stay: u32,
+    pub guts: bool,
+    /// Bodies in worlds this player hosts struggle as they die.
+    pub struggle: bool,
     /// Blood stays where it lands.
     pub pools: bool,
-    /// Stains in half texels, and bodies too in worlds this player hosts.
+    /// Blood in cells half as big, and bodies too in worlds this player hosts.
     pub double: bool,
     /// Rain and water carry it off.
     pub wash: bool,
@@ -292,6 +316,10 @@ impl Client {
                 Category::Hostile => self.hostile,
                 Category::Boss => self.bosses,
             }
+    }
+    /// How far off blood is seen. A shot's victim is often further than bodies are drawn.
+    pub fn blood_distance(&self) -> f64 {
+        (self.distance * 2.0).min(160.0)
     }
     /// The colour of what comes out of `tissue`. The player's own choice covers all that bleeds;
     /// bone chips and metal keep theirs.
@@ -339,15 +367,31 @@ impl Client {
                 _ => None,
             },
         };
+        let double = on("double_detail");
+        // Double detail halves them, down to the finest.
+        let cells = match choice("blood.resolution") {
+            0 => 16,
+            n => 4 << n.min(4),
+        };
+        let cells = if double { (cells * 2).min(64) } else { cells };
         Self {
             preset,
             blood,
             particles: preset.pick([0.0, 25.0, 70.0, 130.0, 260.0]) * number("blood.amount"),
             particle_size: (preset.pick([0.0, 0.8, 1.0, 1.15, 1.4]) * number("blood.size")) as f32,
-            drops: preset.pick([0, 200, 500, 900, 1600]),
+            drops: count("blood.max_drops", preset.pick([0.0, 400.0, 1200.0, 2500.0, 5000.0])) as usize,
+            faces: count("blood.max_stains", preset.pick([0.0, 300.0, 1000.0, 2000.0, 3500.0])) as usize,
+            cells,
+            every: 1 << choice("blood.rate").min(3),
+            stays: (number("blood.minutes") * 1200.0) as u32,
+            gibs: preset.pick([0.0, 0.5, 1.0, 1.6, 2.5]) * number("bits.amount"),
+            most_gibs: preset.pick([0, 80, 250, 500, 1200]),
+            gibs_stay: (number("bits.seconds") * 20.0) as u32,
+            guts: on("bits.guts"),
+            struggle: on("body.struggle"),
             pools: over("blood.pools", preset >= Preset::Medium),
             wash: on("blood.wash"),
-            double: on("double_detail"),
+            double,
             wounds: over("body.wounds", preset != Preset::Off),
             dismember: over("body.dismemberment", preset >= Preset::Medium),
             ragdolls: over("body.ragdolls", preset != Preset::Off),
@@ -393,11 +437,22 @@ pub fn settings() -> Vec<mod_api::BuiltSettingSpec> {
         b.range("size", 0.2, 3.0, 0.1, 1.0);
         b.choice("pools", over(), 0);
         b.toggle("wash", true);
+        b.range("minutes", 0.0, 60.0, 1.0, 10.0);
+        b.choice("resolution", names("resolution", &["auto", "8", "16", "32", "64"]), 0);
+        b.choice("rate", names("rate", &["20", "10", "5", "2"]), 0);
+        b.range("max_drops", 0.0, 8000.0, 100.0, 0.0);
+        b.range("max_stains", 0.0, 4000.0, 100.0, 0.0);
+    });
+    b.group("bits", |b| {
+        b.range("amount", 0.0, 4.0, 0.1, 1.0);
+        b.toggle("guts", true);
+        b.range("seconds", 5.0, 600.0, 5.0, 60.0);
     });
     b.group("body", |b| {
         b.choice("wounds", over(), 0);
         b.choice("dismemberment", over(), 0);
         b.choice("ragdolls", over(), 0);
+        b.toggle("struggle", true);
     });
     b.group("who", |b| {
         b.toggle("players", true);

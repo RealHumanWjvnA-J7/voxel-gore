@@ -45,6 +45,9 @@ Set the same preset in the rules file and the settings page. In each cell, check
 
 - [ ] The body appears where the creature stood, facing the same way, with no second body beside it.
 - [ ] It falls the way it was struck, settles in about 3 seconds, and doesn't shake or sink into the ground.
+- [ ] Killed with an arrow to the chest, a zombie, a player, a cow and a chicken stagger, fall and writhe, then lie still.
+      None flies off, spins or shakes. Shot in the head, each drops at once. An iron golem always does.
+- [ ] A struggling body moves smoothly, with no jumps four times a second.
 - [ ] On stairs, on a cliff's edge, against a wall, in water, and in a one block gap.
 - [ ] `ragdolls = "simple"` gives loose pieces, and `"off"` vanilla's death.
 - [ ] A strong killing cut through the middle leaves two halves.
@@ -63,7 +66,16 @@ Set the same preset in the rules file and the settings page. In each cell, check
 
 - [ ] A hit bursts where it lands, visibly outside the body.
 - [ ] A deep wound goes on spraying in beats, then drips. The spray leaves the wound as the creature walks and turns.
-- [ ] Drops stain floors and walls, and run down walls. They dry brown and fade after about 4 minutes.
+- [ ] Drops stain floors and walls, and run down walls. They dry brown and stay for 10 minutes, or as long as is set.
+- [ ] Blood shows every time something is hit, also against a wall, on the ground, and 80 blocks away.
+- [ ] After a big fight the first stains are still there, and none flicker or vanish as you turn.
+- [ ] No line `blood is drawn the slow way` in the console. If there is one, the game refused the shader or the models.
+- [ ] Each resolution, 8 to 64, looks right and lines up with the blocks' own texels. Note the frame rate.
+- [ ] Punch a cow to death: no spray. A sword still draws blood.
+- [ ] A rifle to the head throws bone and brain, which sticks to a wall behind and slides down.
+- [ ] A sword or rifle to the belly of something that lives on: guts hang out and swing as it walks. They stay with the body.
+- [ ] A body cut through the middle is joined by guts, which tear when a blast parts the halves.
+- [ ] A shader pack on: blood, bits and drops still show.
 - [ ] A pool spreads and comes to rest, and spills over the edge of a block onto what is below.
 - [ ] Rain takes stains under open sky away in about 10 seconds, and leaves those under a roof. Water takes 3.
 - [ ] Blood at night and in a cave is dark, not glowing.

@@ -17,6 +17,10 @@ tendon_chance = "preset"
 ragdolls = "preset"
 # How hard blows throw bodies: 0 to 10.
 impulse = "preset"
+# How many seconds the dying go on moving: they stagger, throw their arms out as they fall, hold their wound and
+# writhe, weaker and weaker. Only as long as their brain is whole and joined to the body; metal has none. 0 lets every
+# body drop limp. The host of a world can also switch it off in Options > Mods > Voxel Gore.
+struggle_seconds = "preset"
 # How long bodies and chunks lie before they sink away.
 chunk_seconds = "preset"
 # The most bodies and chunks at once. A new one takes the oldest one's place.

@@ -9,6 +9,7 @@ use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
 use crate::math::{Rng, V3, add, finite, len, mul, norm_or, sub};
 use crate::model::{Role, SPECIES, category, species_index};
+use crate::nerve::Life;
 use crate::ragdoll::{Assembly, Ragdoll, Stand, assemble};
 use crate::state::{
     MOTION, Motion, Phase, REMAINS, REMAINS_KIND, Remains, SINK_TICKS, Splash, WOUNDS,
@@ -498,6 +499,11 @@ impl World {
             class: wound.class as u8,
             kind: hit.kind.clone(),
             hostile: monster,
+            victim: hit.entity as i32,
+            flesh: 0,
+            bone: 0,
+            brain: 0,
+            guts: 0,
         };
         let Some(species) = species_index(&hit.kind) else {
             // No voxel body: it bleeds where it was hit, and that is all.
@@ -540,6 +546,7 @@ impl World {
         };
         let at = add(feet, stand.place(outcome.at));
         (splash.x, splash.y, splash.z) = (at[0], at[1], at[2]);
+        splash.spill(&outcome.spill, w.layout.fineness());
         tell(host, level, &splash);
         let push = mul(
             line.dir,
@@ -590,6 +597,7 @@ impl World {
                 pieces: vec![f],
                 joints: Vec::new(),
             },
+            life: Life::default(),
         };
         let up = add(mul(push, 0.6), [0.0, 2.0, 0.0]);
         self.lay(host, config, level, remains, |d| {
@@ -649,6 +657,12 @@ impl World {
             origin: feet,
             stand,
             parts,
+            life: Life {
+                seconds: config.struggles(),
+                seed: death.entity ^ (self.tick as u32).rotate_left(16),
+                wound: blow.map(|(at, _)| stand.unplace(at)),
+                hard: blow.map_or(0.0, |(_, push)| len(push)),
+            },
         };
         let blast = death.damage_type.contains("explosion");
         self.lay(host, config, level, remains, |d| match blow {
@@ -675,6 +689,7 @@ impl World {
             old.entity.discard(host);
         }
         let mut doll = Ragdoll::new(remains.layout, &remains.parts, &remains.stand);
+        doll.enliven(remains.nerves(&doll), 0);
         start(&mut doll);
         let at = remains.origin;
         let spawn = EntitySpawn::new(SpawnBody::General);
@@ -903,7 +918,9 @@ impl World {
                     if asleep {
                         (l.phase, l.age) = (Phase::Settled, 0);
                     }
-                    if asleep || l.doll.ticks.is_multiple_of(KEY_FRAME) {
+                    // One that moves of itself strays sooner from what clients work out.
+                    let every = if l.doll.alive() { KEY_FRAME / 2 } else { KEY_FRAME };
+                    if asleep || l.doll.ticks.is_multiple_of(every) {
                         l.tell(host);
                     }
                 }
@@ -1076,11 +1093,14 @@ impl Lying {
         };
         let more = out.parts.pieces.len() > self.remains.parts.pieces.len();
         let (layout, stand) = (self.remains.layout, self.remains.stand);
+        let lived = self.doll.lived;
         self.doll = self.doll.recut(layout, &out.parts, &stand, &out.from);
         self.remains.parts = out.parts;
+        // It struggles on, if the blow left it the brain to.
+        self.doll.enliven(self.remains.nerves(&self.doll), lived);
         let kind = SPECIES[layout.species].kind;
         let at = add(origin, out.at);
-        let splash = Splash {
+        let mut splash = Splash {
             x: at[0],
             y: at[1],
             z: at[2],
@@ -1092,7 +1112,13 @@ impl Lying {
             class: blow.wound.class as u8,
             kind: kind.to_owned(),
             hostile: self.remains.hostile,
+            victim: self.entity.id() as i32,
+            flesh: 0,
+            bone: 0,
+            brain: 0,
+            guts: 0,
         };
+        splash.spill(&out.spill, layout.fineness());
         tell(host, self.level, &splash);
         if more {
             let sound = "minecraft:entity.turtle.egg_break";

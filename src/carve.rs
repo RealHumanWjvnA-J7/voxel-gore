@@ -32,8 +32,31 @@ pub struct Fragment {
     pub keep: Bits,
     pub hurt: Bits,
 }
+/// What a blow turned to bits, in voxels: what it took that isn't in a piece of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spill {
+    pub flesh: u32,
+    pub bone: u32,
+    pub brain: u32,
+    pub guts: u32,
+}
+impl Spill {
+    /// Adds voxel `i` of part `part`.
+    pub fn add(&mut self, layout: &Layout, part: usize, i: usize) {
+        let p = &layout.parts[part];
+        let n = match (p.mats[i], p.def.role) {
+            (Mat::Bone, _) => &mut self.bone,
+            (Mat::Organ, Role::Head) => &mut self.brain,
+            (Mat::Organ, _) => &mut self.guts,
+            _ => &mut self.flesh,
+        };
+        *n += 1;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
+    pub spill: Spill,
     /// Where it struck, in the model frame.
     pub at: V3,
     pub removed: usize,
@@ -312,6 +335,16 @@ pub fn carve(layout: &Layout, body: &mut BodyState, hit: &Hit, limits: &Limits) 
     settle(
         layout, body, &before, hit.lethal, limits, &mut rng, &mut out,
     );
+    for (pi, p) in layout.parts.iter().enumerate() {
+        let (was, now) = (&before.parts[pi].gone, &body.parts[pi].gone);
+        if was == now {
+            continue;
+        }
+        let off: Vec<&Bits> = out.off.iter().filter(|f| usize::from(f.part) == pi).map(|f| &f.keep).collect();
+        (0..p.len())
+            .filter(|&i| now.get(i) && !was.get(i) && !off.iter().any(|f| f.get(i)))
+            .for_each(|i| out.spill.add(layout, pi, i));
+    }
     Some(out)
 }
 

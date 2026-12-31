@@ -11,11 +11,14 @@ mod coat;
 mod config;
 mod cut;
 mod damage;
+mod gibs;
 mod math;
 mod mesh;
 mod model;
+mod nerve;
 mod ragdoll;
 mod server;
+mod stain;
 mod state;
 mod voxel;
 
@@ -77,7 +80,7 @@ impl Hooks for Mod {
         let client = self.client.clone();
         let mut payloads = r.payload_handlers();
         // A player without the mod still joins; they see vanilla.
-        let mut view = payloads.registrar("1").optional();
+        let mut view = payloads.registrar("2").optional();
         let token = view.play_to_client_typed::<Splash>(
             PayloadId("voxel_gore:splash".into()),
             move |splash, cx| {
@@ -221,9 +224,10 @@ impl Hooks for Mod {
     }
     fn client_resources_reloaded(
         &self,
-        _: &mut dyn ClientHost,
+        host: &mut dyn ClientHost,
         _: &mut ClientResourcesReloadedEvent,
     ) {
+        self.client.equip(host);
         self.client.reload();
     }
     fn client_entity_leave(&self, _: &mut dyn ClientHost, event: &mut ClientEntityLeaveEvent<'_>) {
@@ -232,6 +236,34 @@ impl Hooks for Mod {
     /// Before the new level's entities come, whichever way the old one went.
     fn client_level_load(&self, _: &mut dyn ClientHost, _: &mut ClientLevelLoadEvent<'_>) {
         self.client.clear();
+    }
+    fn client_setup(&self, host: &mut dyn ClientHost, _: &mut ClientSetupEvent) {
+        self.client.equip(host);
+    }
+    fn standalone_models(&self, _: &RegistrationContext, event: &mut StandaloneModelsEvent<'_>) {
+        event.models.extend(client::MODELS.map(String::from));
+    }
+    /// Lying blood: a block's side is one quad, and its colours are read from a buffer. Where the
+    /// graphics card can't, it is drawn as plain quads.
+    fn register_render_pipelines(
+        &self,
+        _: &RegistrationContext,
+        event: &mut RegisterRenderPipelinesEvent<'_>,
+    ) {
+        let Ok(id) = Identifier::parse("voxel_gore:stain") else {
+            return;
+        };
+        let stain = RenderPipeline::new(
+            id.clone(),
+            id,
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        );
+        let stain = stain.reads_buffer("stains", client::SHEET_BYTES).optional();
+        event.pipelines.push(match PipelineDepthBias::new(-1.0, -10) {
+            Some(bias) => stain.depth_bias(bias),
+            None => stain,
+        });
     }
     fn register_entity_layers(
         &self,

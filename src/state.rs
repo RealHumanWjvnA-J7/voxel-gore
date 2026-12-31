@@ -11,6 +11,7 @@
 use crate::carve::Fragment;
 use crate::math::{Pose, Quat, V3};
 use crate::model::species_index;
+use crate::nerve::{Life, Nerves};
 use crate::ragdoll::{Assembly, Body, Joint, MAX_PIECES, Ragdoll, Stand};
 use crate::voxel::{Bits, Layout, SIZES, take};
 use mod_api::{AttachmentCodec, AttachmentError, AttachmentType, Compound, PayloadCodec, Tag};
@@ -50,9 +51,26 @@ pub struct Splash {
     pub ratio: f32,
     /// `Class` as a number.
     pub class: u8,
-    /// The victim's type.
+    /// The victim's type, and the entity it is or its remains are.
     pub kind: String,
     pub hostile: bool,
+    pub victim: i32,
+    /// What it turned to bits, in voxels of a texel.
+    pub flesh: i32,
+    pub bone: i32,
+    pub brain: i32,
+    pub guts: i32,
+}
+impl Splash {
+    /// Whether the blow broke the skin.
+    pub fn broke(&self) -> bool {
+        self.flesh + self.bone + self.brain + self.guts > 0
+    }
+    pub fn spill(&mut self, s: &crate::carve::Spill, fineness: f64) {
+        let texels = |n: u32| (f64::from(n) / fineness).ceil() as i32;
+        (self.flesh, self.bone) = (texels(s.flesh), texels(s.bone));
+        (self.brain, self.guts) = (texels(s.brain), texels(s.guts));
+    }
 }
 
 /// A player struck at a body on the ground. The server looks for itself what they hit.
@@ -77,6 +95,7 @@ pub struct Remains {
     pub origin: V3,
     pub stand: Stand,
     pub parts: Assembly,
+    pub life: Life,
 }
 
 #[derive(Default)]
@@ -124,7 +143,7 @@ impl Remains {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Out::default();
         let species = &crate::model::SPECIES[self.layout.species];
-        o.u8(2);
+        o.u8(3);
         o.u8(species.kind.len() as u8);
         o.0.extend(species.kind.bytes());
         o.u8(self.layout.vs);
@@ -146,6 +165,11 @@ impl Remains {
         self.origin.iter().for_each(|v| o.f64(*v));
         o.f32(self.stand.yaw);
         o.f32(self.stand.scale);
+        o.f32(self.life.seconds);
+        o.u32(self.life.seed);
+        o.f32(self.life.hard);
+        o.u8(self.life.wound.is_some().into());
+        self.life.wound.iter().flatten().for_each(|v| o.f32(*v));
         o.u8(self.parts.pieces.len() as u8);
         for f in &self.parts.pieces {
             let n = self.layout.parts[usize::from(f.part)].len();
@@ -164,7 +188,7 @@ impl Remains {
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut i = In(bytes);
-        if i.u8()? != 2 {
+        if i.u8()? != 3 {
             return None;
         }
         let n = usize::from(i.u8()?);
@@ -194,6 +218,15 @@ impl Remains {
             scale: i.f32()?.clamp(0.01, 64.0),
             vel: [0.0; 3],
         };
+        let mut life = Life {
+            seconds: i.f32()?.clamp(0.0, 60.0),
+            seed: i.u32()?,
+            hard: i.f32()?,
+            wound: None,
+        };
+        if i.u8()? != 0 {
+            life.wound = Some(i.v3()?);
+        }
         let mut parts = Assembly::default();
         let pieces = usize::from(i.u8()?);
         if pieces > MAX_PIECES {
@@ -227,7 +260,12 @@ impl Remains {
             origin,
             stand,
             parts,
+            life,
         })
+    }
+    /// The nerves of the ragdoll `doll` of these remains.
+    pub fn nerves(&self, doll: &Ragdoll) -> Option<Nerves> {
+        doll.nerves_of(self.layout, &self.parts, self.stand.scale, &self.life)
     }
 }
 
@@ -244,6 +282,8 @@ pub const SINK_TICKS: u32 = 30;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Motion {
     pub phase: Phase,
+    /// Ticks the body has moved of itself.
+    pub lived: u32,
     /// Each piece's pose, speed and spin.
     pub pieces: Vec<(Pose, V3, V3)>,
 }
@@ -252,6 +292,7 @@ impl Motion {
         let piece = |b: &Body| (b.pose, b.vel, b.spin);
         Self {
             phase,
+            lived: r.lived,
             pieces: r.bodies.iter().map(piece).collect(),
         }
     }
@@ -262,6 +303,9 @@ impl Motion {
             Phase::Settled => 1,
             Phase::Sinking => 2,
         });
+        if self.phase == Phase::Moving {
+            o.u32(self.lived);
+        }
         for (pose, vel, spin) in &self.pieces {
             pose.p.iter().chain(&pose.q.0).for_each(|v| o.f32(*v));
             if self.phase == Phase::Moving {
@@ -278,6 +322,7 @@ impl Motion {
             2 => Phase::Sinking,
             _ => return None,
         };
+        let lived = if phase == Phase::Moving { i.u32()? } else { 0 };
         let mut pieces = Vec::new();
         while !i.0.is_empty() {
             if pieces.len() >= MAX_PIECES {
@@ -292,7 +337,7 @@ impl Motion {
             };
             pieces.push((Pose { p, q }, vel, spin));
         }
-        Some(Self { phase, pieces })
+        Some(Self { phase, lived, pieces })
     }
 }
 
@@ -321,6 +366,7 @@ mod tests {
                 vel: [0.0; 3],
             },
             parts: assemble(layout, &body, true),
+            life: Life { seconds: 6.5, seed: 77, wound: Some([1.0, 2.5, -3.0]), hard: 4.0 },
         }
     }
     #[test]
@@ -332,7 +378,7 @@ mod tests {
         assert_eq!((got.victim, got.skin, got.hostile), (77, r.skin, true));
         assert_eq!((got.coat, got.baby), (r.coat, true));
         assert_eq!(got.origin, r.origin);
-        assert_eq!(got.stand.scale, 0.9375);
+        assert_eq!((got.stand.scale, got.life), (0.9375, r.life));
         for cut in 0..bytes.len() {
             assert!(Remains::decode(&bytes[..cut]).is_none(), "cut at {cut}");
         }

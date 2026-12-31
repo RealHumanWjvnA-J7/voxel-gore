@@ -3,7 +3,7 @@
 //!
 //! A living body is carved at rest, in its model's frame. A dead one's pieces each lie their own
 //! way, so here the wound's shape stays in the world and every piece is held against it.
-use crate::carve::{Fragment, Shape};
+use crate::carve::{Fragment, Shape, Spill};
 use crate::damage::{Class, Wound};
 use crate::math::{Rng, V3, add, dot, len, mul, norm_or, ray_box, sub};
 use crate::ragdoll::{Assembly, Joint, MAX_PIECES, Ragdoll, Stand, distance};
@@ -74,6 +74,7 @@ pub struct Cut {
     /// Where it struck, from the body's origin.
     pub at: V3,
     pub parts: Assembly,
+    pub spill: Spill,
     /// Which of the old pieces each new one was part of.
     pub from: Vec<usize>,
 }
@@ -96,6 +97,7 @@ pub fn cut(body: &Body<'_>, blow: &Blow) -> Option<Cut> {
     let old = &body.parts.pieces;
     let mut new: Vec<(usize, Fragment)> = Vec::new();
     let mut touched = false;
+    let mut spill = Spill::default();
     for (i, f) in old.iter().enumerate() {
         let (mut keep, mut hurt) = (f.keep.clone(), f.hurt.clone());
         let mut lost = false;
@@ -105,6 +107,7 @@ pub fn cut(body: &Body<'_>, blow: &Blow) -> Option<Cut> {
                 let first = blow.wound.class != Class::Blunt && len(off) < 0.7;
                 if shape.takes(off, blow.dir) || first {
                     keep.set(v, false);
+                    spill.add(body.layout, usize::from(f.part), v);
                     hurt.set(v, false);
                     lost = true;
                     break;
@@ -182,6 +185,7 @@ pub fn cut(body: &Body<'_>, blow: &Blow) -> Option<Cut> {
     Some(Cut {
         at,
         parts: Assembly { pieces, joints },
+        spill,
         from,
     })
 }

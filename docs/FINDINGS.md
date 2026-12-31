@@ -45,6 +45,18 @@ Pieces don't collide with each other or with entities.
 - `bake_layer` gives the baked model, so textures come from the model the client really uses.
 - The server isn't told whether a skin uses slim arms.
 
+## Blood and bits
+
+- A view takes 4096 world quads from all mods together. 0.4.0 drew each patch of one colour as a quad of its own, so a big
+  fight ran out of them and far stains vanished. Now a block's side is one quad of a pipeline of this mod's, and its cells'
+  colours lie in a buffer the shader reads (`RenderPipeline::reads_buffer`, `write_pipeline_buffer`). Only sides that
+  changed are sent. Colours cross as whole numbers in float words, packed so that none is a NaN or a denormal.
+- Drops and bits are copies of small models (`draw_model_instances`, 16,384 a view). A tint keeps them on the graphics
+  card's path; `color` would not.
+- The pipeline is optional and both ways fall back to plain quads.
+- `clip` from inside a block says `inside` and nothing else, so a drop that starts in a wall or the ground falls through
+  the world. Drops start from where the way out of the body first meets a block.
+
 ## TaCZ on Horizon
 
 There is no single port. Three public ones were read for ids and behaviour only; no code or asset is copied.

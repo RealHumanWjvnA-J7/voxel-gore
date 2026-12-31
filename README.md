@@ -18,11 +18,18 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   blow can cut the trunk or head apart.
 - **Blood** is a fluid. Drops have a size, weight and air drag, splash when they land hard, and leave stains stretched
   along their way. What lands keeps its volume: it gathers in pools, spreads until it is thin, runs down walls, drips
-  from edges and ceilings, and dries brown. Rain under open sky and water wash it away.
+  from edges and ceilings, and dries brown. Rain under open sky and water wash it away. Fists and falls draw none until
+  the skin breaks.
+- **Chunks, brains and guts.** What a hit takes out flies: bits of flesh, chips of bone, and brain that sticks to walls
+  and slides down. An opened belly lets its guts hang out, and a body cut in two is held together by them until they tear.
 - **The dead can be cut up.** Blades, arrows, bullets and blasts go on carving bodies on the ground, and take pieces off.
 - **Blasts** tear craters and limbs off. A deadly one leaves a body in pieces.
 - **Ragdolls.** Up to 24 rigid pieces on ball joints with limits, thrown by the killing blow. They fall, bounce,
   float, settle, bleed out, and sink away.
+- **The dying struggle.** They stagger to stay on their feet, throw their arms out as they fall, hold their wound and
+  writhe, weaker and weaker, by muscles that pull on the ragdoll and not by an animation. It takes most of a brain, joined
+  to the body: shot through the head, headless or cut off from it, a body drops limp. Iron golems always do. A hard blow
+  or a blast leaves no time to stand.
 - **Consequences.** Lost legs slow you, and a player without legs crawls. Losing the main arm drops what it held and
   halves attack damage. Wounds close as health comes back.
 - **Two sets of options.** The server decides what happens. Each player decides what they see.
@@ -66,6 +73,7 @@ keeps the preset's value and is named in the console.
 | `tendon_chance` | 0 | 0 | **0.6** | 0.5 | 0.3 | A limb with its bone cut hangs instead of coming off |
 | `ragdolls` | off | jointed | **jointed** | jointed | jointed | `jointed`, `simple` (loose pieces) or `off` |
 | `impulse` | 0 | 0.8 | **1** | 1.2 | 1.7 | How hard blows throw bodies |
+| `struggle_seconds` | 0 | 4 | **6** | 8 | 11 | About how long the dying go on moving; 0 is limp |
 | `chunk_seconds` | 0 | 15 | **30** | 60 | 120 | Before bodies and chunks sink |
 | `max_bodies` | 0 | 12 | **32** | 64 | 128 | At once; a new one replaces the oldest |
 | `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
@@ -77,7 +85,7 @@ Not set by the preset: `double_detail` (`false`), `voxel_size` (1, or 2 for coar
 
 **Options > Mods > Voxel Gore.** Nothing here reaches the server.
 
-**Double detail** makes blood, wounds, chunks and bodies of pieces half as big: 8 voxels for each one, and 4 stains.
+**Double detail** makes blood, wounds, chunks and bodies of pieces half as big: 8 voxels for each one, and 4 cells of blood.
 Wounds go as deep, bodies weigh as much and pools get as wide as before. It is off at first, as it is up to 8 times the
 work. On this page it covers everything in a world you host. On someone else's server it covers your blood, and the
 server's `double_detail` the rest. Wounds that are already there keep their size.
@@ -85,7 +93,9 @@ server's `double_detail` the rest. Wounds that are already there keep their size
 | Setting | Off | Low | **Medium** | High | Extreme |
 |---|---|---|---|---|---|
 | Blood drops for a hit worth full health | 0 | 25 | **70** | 130 | 260 |
-| Most drops in the air; six texels of stain for each | 0 | 200 | **500** | 900 | 1600 |
+| Most drops in the air | 0 | 400 | **1200** | 2500 | 5000 |
+| Most block sides with blood on them | 0 | 300 | **1000** | 2000 | 3500 |
+| Bits that fly out, times | 0 | 0.5 | **1** | 1.6 | 2.5 |
 | Droplet size | 0 | 0.8 | **1** | 1.15 | 1.4 |
 | Pools and stains | no | no | **yes** | yes | yes |
 | Wounds, ragdolls | no | yes | **yes** | yes | yes |
@@ -95,7 +105,13 @@ server's `double_detail` the rest. Wounds that are already there keep their size
 
 Over the preset: blood colour (natural, red, green, blue, black, white, or your own), multipliers for amount and
 size, on or off for stains and pools, for rain and water washing them away, for wounds, dismemberment and ragdolls, who shows gore (players, passive, hostile, bosses),
-and the two limits. With ragdolls off you see the usual death.
+and the limits. With ragdolls off you see the usual death.
+
+Blood has more of its own: its **resolution** (8, 16, 32 or 64 cells along a block; 64 needs a fast computer and holds at
+most 1024 block sides), how many times a second it **flows**, the **minutes** it stays (10 at first, 0 for good, until the
+most block sides is reached), and the two most-numbers above. **Chunks, brains and guts** have an amount, a switch for guts
+and the seconds they stay. **Dying bodies struggle** switches that off in worlds you host. Blood is seen twice as far as
+bodies are drawn.
 
 ## Guns
 
@@ -136,7 +152,9 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **Resource packs with their own mob models** (Fresh Animations and the like, `.jem` files) keep their head, eyes and
   all, so on a living creature head wounds are painted on it rather than cut into it.
 - **Voxel size 2** has no visible bone in limbs, and so no hanging limbs.
-- **Ragdolls** start from the standing pose, not the one the creature died in.
+- **Ragdolls** start from the standing pose, not the one the creature died in. Only the dead struggle: the living don't
+  stumble or clutch their wounds.
+- **Bits and guts** are each player's own, like blood: two players don't see the same ones.
 
 ## What is kept
 
@@ -150,11 +168,14 @@ A respawned player is whole.
 ## Cost
 
 - A wound is sent once a hit, as one or two bits a voxel: under 500 bytes for a human body.
-- A body is sent once (about 1 KB for a human), then a key frame twice a second while it moves (about 600 bytes), and
+- A body is sent once (about 1 KB for a human), then a key frame (about 600 bytes) twice a second while it moves, four times while it struggles, and
   one as it settles. A client that comes later is sent the same by the game.
-- Measured outside the game on a cloud machine, optimised: about 80 microseconds a tick for one moving human
-  ragdoll, about 130 for one large blast. So 32 bodies moving at once is about 2.5 ms of a 50 ms tick, and 128 about
-  10 ms. Settled bodies cost next to nothing.
+- Measured outside the game on a cloud machine, optimised: about 60 microseconds a tick for one moving ragdoll, limp or
+  struggling, and about 130 for one large blast. So 32 bodies moving at once is about 2 ms of a 50 ms tick. Settled
+  bodies cost next to nothing.
+- Blood, measured the same way with 1000 block sides covered and six bodies bleeding: 0.45 ms a tick at 16 cells a block
+  (at most 1.0), 1.8 at 32 and 7.7 at 64, without what the game takes to answer where blocks are. A block side is one
+  rectangle to draw.
 - Nothing is carved or simulated with no player within 96 blocks.
 - The caps are `max_bodies`, `voxels_per_tick`, 24 pieces a body, 600 drops a hit and 6 bodies meshed a tick.
   Reading blocks allocates once a tick for each moving body, because the API returns a list.

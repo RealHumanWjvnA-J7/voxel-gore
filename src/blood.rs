@@ -1,15 +1,12 @@
-//! Blood as a fluid: drops in the air, and a film on the faces of blocks.
+//! Blood in the air: drops with a size, and from it their weight and how much the air holds them
+//! back, so mist hangs and heavy drops carry.
 //!
-//! All of it is this client's own. A drop has a size, and from it its weight and how much the air
-//! holds it back, so mist hangs and heavy drops carry. Where one lands it leaves its volume in a
-//! film of texel cells, stretched along its way the flatter it came in. The film keeps its volume:
-//! what is more than the surface holds spreads over a floor, runs down a wall, and falls from an
-//! edge or a ceiling as new drops. It thickens as it dries, and rain and water carry it off.
+//! All of it is this client's own. Where a drop lands it leaves its volume in the films of
+//! [`crate::stain`], stretched along its way the flatter it came in; what is more than a surface
+//! holds comes back from there as new drops.
 use crate::math::{Rng, V3, add, any_perp, cross, dot, len, mul, norm_or, sub};
-use std::collections::HashMap;
+use crate::stain::{Films, Ground, SIDE, Wet};
 
-/// Texels to a block.
-const SIDE: f64 = 16.0;
 /// Blocks a tick, each tick: what the game's own items fall by.
 const FALL: f64 = 0.04;
 /// Air drag of a drop of size 1 at speed 1. A drop of 0.075 falls at most 9 blocks a second.
@@ -17,50 +14,10 @@ const DRAG: f64 = 0.0148;
 /// Ticks a drop falls for before it is given up, and drifts in water before it is gone.
 const DROP_LIFE: u16 = 160;
 const CLOUD_LIFE: u16 = 36;
-/// Volume is counted in texels filled one deep, and a film by how deep it is. This is what a drop one cell wide holds.
+/// Volume is counted in texels filled one deep. This is what a drop one texel wide holds.
 const DROP_FILL: f64 = 0.5;
-/// What a cell holds against its weight, by what it lies on.
-const HOLD_FLOOR: f32 = 0.9;
-const HOLD_WALL: f32 = 0.5;
-const HOLD_CEILING: f32 = 1.2;
-/// Ticks until blood is half as runny, until it is dry, and until it is gone.
-const THICKENS: f32 = 400.0;
-const DRY: u32 = 1800;
-pub const FILM_LIFE: u32 = 4800;
-const FADE: u32 = 400;
-/// Every cell is looked at once in this many ticks: its light, its block, and the weather.
-const ROUND: usize = 32;
-/// The most cells begun in one tick. Each asks the world what is there.
-const NEW_CELLS: usize = 400;
-/// Cells there may be for each drop there may be.
-const CELLS_PER_DROP: usize = 6;
-
-/// What the way out of a surface point finds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Spot {
-    /// The surface goes on here, at this height along its axis.
-    On(f64),
-    /// Nothing holds it here.
-    Edge,
-    /// Another block stands on it here.
-    Blocked,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wet {
-    Dry,
-    Rain,
-    Water,
-}
-/// The world as blood meets it.
-pub trait Ground {
-    /// Where the way from one point to another hits a block, and the way out of its face.
-    fn meets(&self, from: V3, to: V3) -> Option<(V3, V3)>;
-    /// What is at `at` on a surface that faces `n`.
-    fn spot(&self, at: V3, n: V3) -> Spot;
-    /// How bright a place is, 0 to 1.
-    fn light(&self, at: V3) -> f32;
-    fn wet(&self, at: V3) -> Wet;
-}
+/// A drop is never drawn thinner than this much of its distance: about a pixel and a half.
+const THIN: f64 = 0.0018;
 
 #[derive(Clone, Copy, Debug)]
 struct Drop {
@@ -70,6 +27,7 @@ struct Drop {
     size: f64,
     color: u32,
     light: f32,
+    lamps: [u8; 2],
     stains: bool,
     /// Thrown up by another drop's landing: it doesn't splash again.
     small: bool,
@@ -87,127 +45,12 @@ fn size_of(volume: f64) -> f64 {
     (volume / DROP_FILL).cbrt() / SIDE
 }
 
-/// A texel of a block face: the axis it faces along and which way, where along it, and its place
-/// on the face's own two axes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct Cell {
-    /// Half a texel wide, for double detail.
-    fine: bool,
-    axis: u8,
-    up: bool,
-    plane: i32,
-    b: i32,
-    a: i32,
-}
-/// Cells to a block, and the texels one covers.
-fn side(fine: bool) -> f64 {
-    if fine { SIDE * 2.0 } else { SIDE }
-}
-fn area(fine: bool) -> f64 {
-    if fine { 0.25 } else { 1.0 }
-}
-/// A face's own two axes.
-fn sides(axis: u8) -> [usize; 2] {
-    match axis {
-        0 => [1, 2],
-        1 => [0, 2],
-        _ => [0, 1],
-    }
-}
-impl Cell {
-    fn at(p: V3, n: V3, fine: bool) -> (Self, f64) {
-        let axis = (0..3)
-            .max_by(|&i, &j| n[i].abs().total_cmp(&n[j].abs()))
-            .unwrap_or(1);
-        let [a, b] = sides(axis as u8);
-        let cell = |v: f64| (v * side(fine)).floor() as i32;
-        let me = Self {
-            fine,
-            axis: axis as u8,
-            up: n[axis] > 0.0,
-            plane: (p[axis] * SIDE).round() as i32,
-            a: cell(p[a]),
-            b: cell(p[b]),
-        };
-        (me, p[axis])
-    }
-    fn out(self) -> V3 {
-        let mut n = [0.0; 3];
-        n[usize::from(self.axis)] = if self.up { 1.0 } else { -1.0 };
-        n
-    }
-    fn middle(self, plane: f64) -> V3 {
-        let [a, b] = sides(self.axis);
-        let mut p = [plane; 3];
-        p[a] = (f64::from(self.a) + 0.5) / side(self.fine);
-        p[b] = (f64::from(self.b) + 0.5) / side(self.fine);
-        p
-    }
-    fn beside(self, a: i32, b: i32) -> Self {
-        Self {
-            a: self.a + a,
-            b: self.b + b,
-            ..self
-        }
-    }
-    /// The next one down a wall, a little to the side in some places, so that runs wander.
-    fn below(self) -> Self {
-        let side = match self.noise() % 9 {
-            0 => 1,
-            1 => -1,
-            _ => 0,
-        };
-        // A wall's upright axis is the first of an east or west face, the second of the others.
-        if self.axis == 0 {
-            self.beside(-1, side)
-        } else {
-            self.beside(side, -1)
-        }
-    }
-    fn wall(self) -> bool {
-        self.axis != 1
-    }
-    fn hold(self) -> f32 {
-        match (self.wall(), self.up) {
-            (true, _) => HOLD_WALL,
-            (_, true) => HOLD_FLOOR,
-            _ => HOLD_CEILING,
-        }
-    }
-    /// Always the same for one cell: no surface is even, so a pool's edge isn't.
-    fn noise(self) -> u32 {
-        let mut h = 0x811C_9DC5_u32;
-        for v in [i32::from(self.axis), self.plane, self.a, self.b] {
-            h = (h ^ v as u32).wrapping_mul(0x0100_0193);
-            h ^= h >> 15;
-        }
-        h
-    }
-}
-#[derive(Clone, Copy, Debug)]
-struct Film {
-    cell: Cell,
-    plane: f64,
-    /// How deep it is, in texels.
-    volume: f32,
-    color: u32,
-    born: u32,
-    light: f32,
-    /// How much of it rain and water took, 0 to 1.
-    washed: f32,
-    /// It may still flow.
-    moves: bool,
-}
-/// One rectangle of film, as it is drawn.
-#[derive(Clone, Copy, Debug)]
-struct Patch {
-    corners: [V3; 4],
-    argb: u32,
-}
-
 /// A burst of drops.
 #[derive(Clone, Copy, Debug)]
 pub struct Jet {
+    /// Inside the body, where no block is. The way from here to `at` is looked along, so that a
+    /// wound held against a wall or the ground bleeds onto it, not into it.
+    pub from: V3,
     pub at: V3,
     pub dir: V3,
     /// Blocks a tick.
@@ -220,46 +63,45 @@ pub struct Jet {
     pub stains: bool,
 }
 
+/// A drop as it is drawn: a streak along `way`, `long` from its middle to its ends.
+#[derive(Clone, Copy, Debug)]
+pub struct Streak {
+    pub at: V3,
+    pub way: V3,
+    pub long: f64,
+    pub wide: f64,
+    pub color: u32,
+    pub alpha: u32,
+    pub light: f32,
+    pub lamps: [u8; 2],
+}
+
 #[derive(Debug, Default)]
 pub struct Blood {
     drops: Vec<Drop>,
-    films: Vec<Film>,
-    index: HashMap<Cell, usize>,
-    moving: Vec<Cell>,
-    patches: Vec<Patch>,
-    stale: bool,
-    now: u32,
-    round: usize,
-    begun: usize,
-    /// The most drops in the air. New ones past it are not made.
+    pub films: Films,
+    /// The most drops in the air. A burst past it is made of fewer, bigger ones.
     pub most: usize,
-    fine: bool,
 }
 
 impl Blood {
-    /// Cells of half a texel. What lies there in the other size is wiped away.
-    pub fn set_fine(&mut self, fine: bool) {
-        if self.fine != fine {
-            self.fine = fine;
-            self.wipe();
+    pub fn jet(&mut self, j: &Jet, ground: &dyn Ground, rng: &mut Rng) {
+        if j.count == 0 || self.most == 0 {
+            return;
         }
-    }
-    fn wipe(&mut self) {
-        self.films.clear();
-        self.index.clear();
-        self.moving.clear();
-        self.stale = true;
-    }
-    fn new_cells(&self) -> usize {
-        if self.fine { NEW_CELLS * 2 } else { NEW_CELLS }
-    }
-    fn most_cells(&self) -> usize {
-        let each = if self.fine { CELLS_PER_DROP * 3 } else { CELLS_PER_DROP };
-        (self.most * each).max(1)
-    }
-    pub fn jet(&mut self, j: &Jet, light: f32, rng: &mut Rng) {
+        let Some(at) = open_start(j.from, j.at, ground) else {
+            return;
+        };
+        let (light, lamps) = (ground.light(at), ground.lamps(at));
+        // When the air is full a burst still shows, with its blood in fewer drops.
         let room = self.most.saturating_sub(self.drops.len());
-        for _ in 0..j.count.min(room) {
+        let least = j.count.min(self.most.div_ceil(24));
+        let count = j.count.min(room.max(least));
+        if self.drops.len() + count > self.most * 2 {
+            return;
+        }
+        let size = j.size * (j.count as f64 / count as f64).cbrt().min(1.8);
+        for _ in 0..count {
             let way = norm_or(
                 add(mul(j.dir, 1.0 - j.spread), mul(rng.dir(), j.spread)),
                 j.dir,
@@ -268,12 +110,13 @@ impl Blood {
             let bell = (0..4).map(|_| rng.unit() - 0.5).sum::<f64>() * 1.7;
             let v = mul(way, j.speed * (0.35 + 0.9 * rng.unit()));
             self.drops.push(Drop {
-                p: j.at,
-                before: j.at,
+                p: at,
+                before: at,
                 v,
-                size: j.size * (bell * 0.5).exp(),
+                size: size * (bell * 0.5).exp(),
                 color: shade(j.color, 0.85 + 0.25 * rng.unit() as f32),
                 light,
+                lamps,
                 stains: j.stains,
                 small: false,
                 cloud: false,
@@ -284,32 +127,59 @@ impl Blood {
 
     /// Lets `volume` out onto the floor under `at`. What can't land is lost.
     pub fn seep(&mut self, at: V3, volume: f64, color: u32, ground: &dyn Ground) {
-        let from = add(at, [0.0, 0.3, 0.0]);
+        let mut from = add(at, [0.0, 0.3, 0.0]);
+        if ground.buried(from) {
+            from = at;
+        }
         if let Some((p, n)) = ground.meets(from, sub(at, [0.0, 1.0, 0.0]))
             && n[1] > 0.5
         {
-            let (cell, plane) = Cell::at(p, n, self.fine);
-            let deep = (volume / area(self.fine)) as f32;
-            self.pour(cell, plane, deep, color, ground);
+            let (cell, plane) = self.films.cell(p, n);
+            let deep = (volume / self.films.area()) as f32;
+            self.films.land(cell, plane, deep, color, ground);
         }
+    }
+
+    /// A mark of `wide` texels where something that bleeds touched a block.
+    pub fn smear(&mut self, at: V3, n: V3, wide: f64, volume: f64, color: u32, ground: &dyn Ground) {
+        let d = Drop {
+            p: at,
+            before: at,
+            v: mul(n, -0.1),
+            size: wide / SIDE,
+            color,
+            light: 1.0,
+            lamps: [15; 2],
+            stains: true,
+            small: true,
+            cloud: false,
+            age: 0,
+        };
+        self.land(&d, at, n, volume, ground);
     }
 
     /// One tick.
     pub fn tick(&mut self, keep_films: bool, ground: &dyn Ground, rng: &mut Rng) {
-        self.now = self.now.wrapping_add(1);
-        self.begun = 0;
         if !keep_films && !self.films.is_empty() {
-            self.wipe();
+            self.films.wipe();
         }
+        self.films.begin_tick(ground);
         self.fly(keep_films, ground, rng);
-        // Half as far a step takes two for the same way.
-        for _ in 0..if self.fine { 2 } else { 1 } {
-            self.flow(ground);
-        }
-        self.look_round(ground);
-        if self.stale || self.now.is_multiple_of(40) {
-            self.stale = false;
-            self.cover();
+        let room = self.most.saturating_sub(self.drops.len());
+        for drip in self.films.tick(room, ground) {
+            self.drops.push(Drop {
+                p: drip.at,
+                before: drip.at,
+                v: [0.0; 3],
+                size: size_of(f64::from(drip.volume) * self.films.area()),
+                color: drip.color,
+                light: drip.light,
+                lamps: ground.lamps(drip.at),
+                stains: true,
+                small: false,
+                cloud: false,
+                age: 0,
+            });
         }
     }
 
@@ -332,8 +202,11 @@ impl Blood {
             let to = add(d.p, d.v);
             let life = if d.cloud { CLOUD_LIFE } else { DROP_LIFE };
             let Some((at, n)) = ground.meets(d.p, to) else {
+                // Water is asked for where a drop comes into another block.
+                let block = |p: V3| p.map(|v| v.floor() as i64);
+                let new = d.age == 1 || block(to) != block(d.p);
                 d.p = to;
-                if !d.cloud && ground.wet(to) == Wet::Water {
+                if !d.cloud && (new || d.age % 4 == 0) && ground.wet(to) == Wet::Water {
                     (d.cloud, d.age) = (true, 0);
                 }
                 return d.age < life;
@@ -346,8 +219,6 @@ impl Blood {
         });
         let room = self.most.saturating_sub(drops.len());
         drops.extend(more.into_iter().take(room));
-        // What fell from the films meanwhile.
-        drops.append(&mut self.drops);
         self.drops = drops;
     }
 
@@ -358,7 +229,8 @@ impl Blood {
         // A drop breaks up when its speed beats what holds it together, which a small one needs
         // more speed for.
         let break_up = hard * hard * d.size / (0.3 * 0.3 * 0.06);
-        if d.small || break_up < 1.0 || volume < 0.15 {
+        let full = self.drops.len() + more.len() >= self.most;
+        if d.small || full || break_up < 1.0 || volume < 0.15 {
             return volume;
         }
         let count = (1.0 + break_up.min(4.0)) as usize;
@@ -390,369 +262,96 @@ impl Blood {
         let long = wide / steep;
         let along = norm_or(add(d.v, mul(n, -dot(d.v, n))), any_perp(n));
         let across = cross(n, along);
-        let (home, plane) = Cell::at(at, n, self.fine);
+        let (home, plane) = self.films.cell(at, n);
         let mut cells = vec![home];
-        let reach = (long.ceil().min(8.0) * 2.0 * side(self.fine) / SIDE) as i32;
+        let reach = (long.min(8.0) * 2.0 * self.films.side() as f64 / SIDE).ceil() as i32;
         let ahead = mul(along, (long - wide) / SIDE);
         for b in -reach..=reach {
             for a in -reach..=reach {
-                let c = home.beside(a, b);
-                let off = mul(sub(sub(c.middle(plane), at), ahead), SIDE);
+                let c = self.films.beside(home, a, b);
+                let off = mul(sub(sub(self.films.middle(c, plane), at), ahead), SIDE);
                 let (x, y) = (dot(off, along) / long, dot(off, across) / wide);
                 if c != home && x * x + y * y < 1.0 {
                     cells.push(c);
                 }
             }
         }
-        let share = (volume / area(self.fine) / cells.len() as f64) as f32;
-        let mut left = 0.0;
-        for c in cells.into_iter().rev() {
-            // The first cell, last in this order, takes what the others could not.
-            let v = if c == home { share + left } else { share };
-            if !self.pour(c, plane, v, d.color, ground) {
+        let share = (volume / self.films.area() / cells.len() as f64) as f32;
+        let (mut left, mut held) = (0.0, None);
+        for c in cells {
+            if self.films.land(c, plane, share, d.color, ground) {
+                held = held.or(Some(c));
+            } else {
                 left += share;
             }
         }
-    }
-
-    /// Adds to a cell, or begins it. False when nothing is there to hold it.
-    fn pour(&mut self, c: Cell, plane: f64, volume: f32, color: u32, ground: &dyn Ground) -> bool {
-        if let Some(&i) = self.index.get(&c) {
-            let f = &mut self.films[i];
-            f.volume += volume;
-            if volume > 0.3 * f.volume {
-                // Fresh blood over old.
-                (f.color, f.born, f.washed) = (color, self.now, 0.0);
-            }
-            if f.volume > c.hold() && !f.moves {
-                f.moves = true;
-                self.moving.push(c);
-            }
-            self.stale = true;
-            return true;
-        }
-        if self.begun >= self.new_cells() {
-            return false;
-        }
-        self.begun += 1;
-        let Spot::On(plane) = ground.spot(c.middle(plane), c.out()) else {
-            return false;
-        };
-        self.begin(c, plane, volume, color, ground);
-        true
-    }
-    fn begin(&mut self, c: Cell, plane: f64, volume: f32, color: u32, ground: &dyn Ground) {
-        if self.films.len() >= self.most_cells() {
-            // The oldest of a few makes room.
-            let n = self.films.len();
-            let pick = (0..8)
-                .map(|i| (self.round + i * 97) % n)
-                .min_by_key(|&i| self.films[i].born);
-            self.drop_film(pick.unwrap_or(0));
-        }
-        let moves = volume > c.hold();
-        if moves {
-            self.moving.push(c);
-        }
-        self.index.insert(c, self.films.len());
-        self.films.push(Film {
-            cell: c,
-            plane,
-            volume,
-            color,
-            born: self.now,
-            light: ground.light(add(c.middle(plane), mul(c.out(), 0.1))),
-            washed: 0.0,
-            moves,
-        });
-        self.stale = true;
-    }
-    fn drop_film(&mut self, i: usize) {
-        let gone = self.films.swap_remove(i);
-        self.index.remove(&gone.cell);
-        if let Some(moved) = self.films.get(i) {
-            self.index.insert(moved.cell, i);
-        }
-        self.stale = true;
-    }
-
-    /// Moves what is more than its surface holds.
-    fn flow(&mut self, ground: &dyn Ground) {
-        let moving = std::mem::take(&mut self.moving);
-        for c in moving {
-            let Some(&i) = self.index.get(&c) else {
-                continue;
-            };
-            let f = self.films[i];
-            let age = self.now.wrapping_sub(f.born);
-            let spare = f.volume - c.hold();
-            if spare <= 0.03 || age > DRY && f.washed == 0.0 {
-                self.films[i].moves = false;
-                continue;
-            }
-            let runny = 1.0 / (1.0 + age as f32 / THICKENS);
-            let lost = if c.wall() {
-                self.run(&f, spare, runny, ground)
-            } else if c.up {
-                self.spread(&f, spare, runny, ground)
-            } else {
-                // A ceiling lets go of a whole drop at a time.
-                self.fall(&f, c.middle(f.plane), spare * 0.9)
-            };
-            // The cell may stand elsewhere in the list by now.
-            if let Some(&i) = self.index.get(&c) {
-                self.films[i].volume -= lost;
-                // At rest until more comes; one that only waits for its turn stays awake.
-                let awake = lost > 0.0 || self.begun >= self.new_cells() || self.drops.len() >= self.most;
-                self.films[i].moves = awake;
-                if awake {
-                    self.moving.push(c);
-                }
-                self.stale |= lost > 0.0;
-            }
-        }
-    }
-    fn spread(&mut self, f: &Film, spare: f32, runny: f32, ground: &dyn Ground) -> f32 {
-        let mut lost = 0.0;
-        for (a, b) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
-            let c = f.cell.beside(a, b);
-            if let Some(&i) = self.index.get(&c) {
-                // Level with its neighbour.
-                let more = f.volume - self.films[i].volume;
-                if more > 0.04 {
-                    let m = (more * 0.22 * runny).min(spare * 0.25);
-                    self.pour(c, f.plane, m, f.color, ground);
-                    lost += m;
-                }
-                continue;
-            }
-            // The rim holds until enough stands behind it, in some places more than in others.
-            let rim = 0.12 + (c.noise() % 64) as f32 / 64.0 * 0.5;
-            if spare < rim || self.begun >= self.new_cells() {
-                continue;
-            }
-            self.begun += 1;
-            let m = spare * 0.25 * runny;
-            match ground.spot(c.middle(f.plane), c.out()) {
-                Spot::On(plane) => {
-                    self.begin(c, plane, m, f.color, ground);
-                    lost += m;
-                }
-                Spot::Edge => lost += self.fall(f, c.middle(f.plane), spare * 0.5),
-                Spot::Blocked => {}
-            }
-        }
-        lost
-    }
-    fn run(&mut self, f: &Film, spare: f32, runny: f32, ground: &dyn Ground) -> f32 {
-        let c = f.cell.below();
-        let m = spare * 0.4 * runny;
-        if self.index.contains_key(&c) {
-            self.pour(c, f.plane, m, f.color, ground);
-            return m;
-        }
-        if spare < 0.15 || self.begun >= self.new_cells() {
-            return 0.0;
-        }
-        self.begun += 1;
-        match ground.spot(c.middle(f.plane), c.out()) {
-            Spot::On(plane) => {
-                self.begin(c, plane, m, f.color, ground);
-                m
-            }
-            // The wall ends, or a floor does it: it drips off, and lands on what is below.
-            Spot::Edge | Spot::Blocked => {
-                let at = add(f.cell.middle(f.plane), mul(f.cell.out(), 0.04));
-                self.fall(f, at, spare * 0.8)
-            }
-        }
-    }
-    /// A drop falls from the film at `at` and takes `volume` of its depth. Returns what fell.
-    fn fall(&mut self, f: &Film, at: V3, volume: f32) -> f32 {
-        if volume < 0.12 || self.drops.len() >= self.most {
-            return 0.0;
-        }
-        let p = add(at, mul(f.cell.out(), 0.02));
-        self.drops.push(Drop {
-            p,
-            before: p,
-            v: [0.0; 3],
-            size: size_of(f64::from(volume) * area(f.cell.fine)),
-            color: f.color,
-            light: f.light,
-            stains: true,
-            small: false,
-            cloud: false,
-            age: 0,
-        });
-        volume
-    }
-
-    /// Looks at a share of the cells: what time, the weather and broken blocks did to them.
-    fn look_round(&mut self, ground: &dyn Ground) {
-        for _ in 0..self.films.len().div_ceil(ROUND) {
-            if self.round >= self.films.len() {
-                self.round = 0;
-            }
-            let Some(f) = self.films.get(self.round).copied() else {
-                return;
-            };
-            let at = f.cell.middle(f.plane);
-            let above = add(at, mul(f.cell.out(), 0.1));
-            let wet = ground.wet(above);
-            let (washed, thinner) = match wet {
-                Wet::Dry => (0.0, 1.0),
-                // Ten seconds or so of rain; water takes two or three.
-                Wet::Rain => (0.15, 0.88),
-                Wet::Water => (0.5, 0.5),
-            };
-            let there = matches!(ground.spot(at, f.cell.out()), Spot::On(_));
-            let old = self.now.wrapping_sub(f.born) >= FILM_LIFE;
-            if !there || old || f.washed + washed >= 1.0 || f.volume * thinner < 0.004 {
-                // Another takes its place in the list, so the round stays where it is.
-                self.drop_film(self.round);
-                continue;
-            }
-            let light = ground.light(above);
-            let me = &mut self.films[self.round];
-            self.stale |= washed > 0.0 || (light - me.light).abs() > 0.04;
-            me.light = light;
-            me.washed += washed;
-            me.volume *= thinner;
-            if wet == Wet::Rain && f.cell.wall() {
-                // Rain on a wall runs down, and takes the blood with it.
-                me.volume += 0.35;
-                if !me.moves {
-                    me.moves = true;
-                    self.moving.push(f.cell);
-                }
-            }
-            self.round += 1;
+        // The first cell that holds any takes what the others could not.
+        if let Some(c) = held.filter(|_| left > 0.0) {
+            self.films.land(c, plane, left, d.color, ground);
         }
     }
 
-    /// Covers the films with rectangles of one look.
-    fn cover(&mut self) {
-        let mut cells: Vec<(Cell, u32, f64)> = self
-            .films
-            .iter()
-            .map(|f| (f.cell, self.look(f), f.plane))
-            .collect();
-        cells.sort_unstable_by_key(|c| c.0);
-        self.patches.clear();
-        // The rows of the line before, which the next line may lengthen: where, look and patch.
-        let mut last: Vec<([i32; 2], u32, usize)> = Vec::new();
-        let mut row: Vec<([i32; 2], u32, usize)> = Vec::new();
-        let mut line: Option<Cell> = None;
-        let mut i = 0;
-        while i < cells.len() {
-            let (c, look, plane) = cells[i];
-            let mut j = i + 1;
-            while j < cells.len()
-                && cells[j].1 == look
-                && cells[j].0 == c.beside((j - i) as i32, 0)
-            {
-                j += 1;
-            }
-            let start = Cell { a: 0, ..c };
-            if line != Some(start) {
-                let next = line == Some(start.beside(0, -1));
-                last = if next {
-                    std::mem::take(&mut row)
-                } else {
-                    row.clear();
-                    Vec::new()
-                };
-                line = Some(start);
-            }
-            let ends = [c.a, c.a + (j - i) as i32];
-            let [a, b] = sides(c.axis);
-            let high = f64::from(c.b + 1) / side(self.fine);
-            let same = last.iter().find(|l| l.0 == ends && l.1 == look);
-            let patch = if let Some(&(_, _, p)) = same {
-                self.patches[p].corners[2][b] = high;
-                self.patches[p].corners[3][b] = high;
-                p
-            } else {
-                // Off the face by a hair, so that it isn't drawn into it.
-                let mut at = [plane + if c.up { 0.0035 } else { -0.0035 }; 3];
-                at[b] = f64::from(c.b) / side(self.fine);
-                at[a] = f64::from(ends[0]) / side(self.fine);
-                let mut corners = [at; 4];
-                corners[1][a] = f64::from(ends[1]) / side(self.fine);
-                corners[2][a] = corners[1][a];
-                corners[2][b] = high;
-                corners[3][b] = high;
-                self.patches.push(Patch {
-                    corners,
-                    argb: look,
-                });
-                self.patches.len() - 1
-            };
-            row.push((ends, look, patch));
-            i = j;
-        }
-    }
-    /// A cell's colour: thin blood shows what is under it, old blood is brown. In few steps, so
-    /// that cells beside each other share one.
-    fn look(&self, f: &Film) -> u32 {
-        let age = self.now.wrapping_sub(f.born);
-        let step = |v: f32, n: f32| (v.clamp(0.0, 1.0) * n).round() / n;
-        let thick = step(0.45 + f.volume * 0.75, 6.0);
-        let left = FILM_LIFE.saturating_sub(age).min(FADE) as f32 / FADE as f32;
-        let alpha = 240.0 * thick * step(left, 8.0) * step(1.0 - f.washed, 8.0);
-        let dry = step(age as f32 / DRY as f32, 6.0);
-        let [r, g, b] = [16, 8, 0].map(|s| (f.color >> s & 255) as f32);
-        // Red goes first; the other colours only darken.
-        let grey = (r + g + b) / 3.0;
-        let dried = [r, g, b].map(|c| c * (1.0 - 0.62 * dry) + grey * 0.12 * dry);
-        let light = step(f.light, 12.0);
-        let rgb = dried
-            .into_iter()
-            .fold(0, |n, c| n << 8 | (c * light).clamp(0.0, 255.0) as u32);
-        (alpha as u32) << 24 | rgb
-    }
-
-    /// The quads to draw: corners, and the colour with its alpha.
-    pub fn draw(&self, eye: V3, partial: f64, far: f64, mut quad: impl FnMut([V3; 4], u32)) {
-        for p in &self.patches {
-            if len(sub(p.corners[0], eye)) <= far && p.argb >> 24 > 0 {
-                quad(p.corners, p.argb);
-            }
-        }
+    /// The drops to draw, each no thinner than the eye can see.
+    pub fn streaks(&self, eye: V3, partial: f64, far: f64, mut show: impl FnMut(Streak)) {
         for d in &self.drops {
-            let p = add(d.before, mul(sub(d.p, d.before), partial));
-            let view = sub(p, eye);
-            if len(view) > far {
+            let at = add(d.before, mul(sub(d.p, d.before), partial));
+            let away = len(sub(at, eye));
+            if away > far {
                 continue;
             }
             // Drawn as long as it moves in a third of a tick, as the eye sees it.
             let way = norm_or(d.v, [0.0, -1.0, 0.0]);
-            let blur = if d.cloud { 0.0 } else { len(d.v) * 0.33 };
-            let blur = blur.min(0.25);
-            let long = mul(way, d.size * 0.5 + blur);
+            let blur = if d.cloud { 0.0 } else { (len(d.v) * 0.33).min(0.25) };
             // The longer the streak the thinner: it is the same blood.
             let wide = d.size / (1.0 + blur / d.size.max(0.004)).sqrt();
-            let mut side = cross(way, view);
-            if dot(side, side) < 1e-9 {
-                side = any_perp(way);
-            }
-            let side = mul(norm_or(side, [1.0, 0.0, 0.0]), wide * 0.5);
-            let alpha = if d.cloud {
-                150 * u32::from(CLOUD_LIFE.saturating_sub(d.age)) / u32::from(CLOUD_LIFE)
-            } else {
-                0xFF
-            };
-            quad(
-                [
-                    add(p, sub(long, side)),
-                    sub(p, add(long, side)),
-                    add(p, sub(side, long)),
-                    add(p, add(long, side)),
-                ],
-                alpha << 24 | shade(d.color, d.light),
-            );
+            let wide = wide.max(away * THIN);
+            show(Streak {
+                at,
+                way,
+                long: d.size.max(wide) * 0.5 + blur,
+                wide,
+                color: d.color,
+                alpha: if d.cloud {
+                    150 * u32::from(CLOUD_LIFE.saturating_sub(d.age)) / u32::from(CLOUD_LIFE)
+                } else {
+                    0xFF
+                },
+                light: d.light,
+                lamps: d.lamps,
+            });
         }
+    }
+}
+
+/// Where something leaves a body for `at`: there, or on this side of the block in between.
+pub fn open_start(from: V3, at: V3, ground: &dyn Ground) -> Option<V3> {
+    if let Some((p, n)) = ground.meets(from, at) {
+        return Some(add(p, mul(n, 0.03)));
+    }
+    if !ground.buried(at) {
+        return Some(at);
+    }
+    // The body itself lies partly in the ground: up and out.
+    (0..5)
+        .map(|k| add(from, [0.0, 0.2 * f64::from(k), 0.0]))
+        .find(|p| !ground.buried(*p))
+}
+
+impl Streak {
+    /// The streak as a flat quad turned to the eye.
+    pub fn quad(&self, eye: V3) -> [V3; 4] {
+        let long = mul(self.way, self.long);
+        let mut side = cross(self.way, sub(self.at, eye));
+        if dot(side, side) < 1e-9 {
+            side = any_perp(self.way);
+        }
+        let side = mul(norm_or(side, [1.0, 0.0, 0.0]), self.wide * 0.5);
+        [
+            add(self.at, sub(long, side)),
+            sub(self.at, add(long, side)),
+            add(self.at, sub(side, long)),
+            add(self.at, add(long, side)),
+        ]
     }
 }
 
@@ -773,7 +372,9 @@ pub fn bright(level: i32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stain::{Seen, Spot};
     const JET: Jet = Jet {
+        from: [0.5, 1.5, 0.5],
         at: [0.5, 1.5, 0.5],
         dir: [1.0, 0.0, 0.0],
         speed: 0.3,
@@ -818,6 +419,9 @@ mod tests {
                 (p, [0.0, 1.0, 0.0])
             })
         }
+        fn buried(&self, at: V3) -> bool {
+            self.solid(at)
+        }
         fn spot(&self, at: V3, n: V3) -> Spot {
             let axis = if n[1].abs() > 0.5 { 1 } else { 0 };
             if self.solid(add(at, mul(n, 0.05))) {
@@ -844,7 +448,7 @@ mod tests {
     }
     fn run(ticks: usize, films: bool, room: &Room) -> Blood {
         let (mut b, mut rng) = blood(400);
-        b.jet(&JET, 1.0, &mut rng);
+        b.jet(&JET, &PLAIN, &mut rng);
         for _ in 0..ticks {
             b.tick(films, room, &mut rng);
         }
@@ -852,17 +456,18 @@ mod tests {
     }
     fn volume(b: &Blood) -> f64 {
         let air: f64 = b.drops.iter().map(Drop::volume).sum();
-        air + b.films.iter().map(|f| f64::from(f.volume)).sum::<f64>() * area(b.fine)
+        air + b.films.volume()
     }
     fn falls(size: f64) -> f64 {
         let (mut b, mut rng) = blood(4);
         b.jet(
             &Jet {
+                from: [0.0, 300.0, 0.0],
                 at: [0.0, 300.0, 0.0],
                 count: 1,
                 ..JET
             },
-            1.0,
+            &PLAIN,
             &mut rng,
         );
         b.drops[0].size = size;
@@ -882,10 +487,11 @@ mod tests {
     fn a_jet_lands_and_no_blood_is_lost_or_made() {
         let before = volume(&run(0, true, &PLAIN));
         let b = run(120, true, &PLAIN);
-        assert!(b.drops.is_empty() && b.films.len() > 50);
+        assert!(b.drops.is_empty() && b.films.all().len() > 50);
         let after = volume(&b);
         assert!((after - before).abs() < before * 0.02, "{before} {after}");
-        assert!(b.films.iter().all(|f| f.plane == 0.0 && f.cell.up));
+        assert!(b.films.all().iter().all(|f| f.2 == 0.0 && f.1));
+        assert!(b.films.sound());
     }
     #[test]
     fn a_flat_hit_leaves_a_long_stain_and_a_steep_one_a_round_one() {
@@ -898,17 +504,19 @@ mod tests {
                 size: 0.12,
                 color: 0,
                 light: 1.0,
+                lamps: [15; 2],
                 stains: true,
                 small: true,
                 cloud: false,
                 age: 0,
             };
             b.land(&d, [0.5, 0.0, 0.5], [0.0, 1.0, 0.0], d.volume(), &PLAIN);
-            let span = |of: fn(&Film) -> i32| {
-                let all = b.films.iter().map(of);
+            let cells = b.films.all();
+            let span = |of: fn(&Seen) -> i32| {
+                let all = cells.iter().map(of);
                 all.clone().max().unwrap() - all.min().unwrap() + 1
             };
-            (span(|f| f.cell.a), span(|f| f.cell.b))
+            (span(|f| f.3), span(|f| f.4))
         };
         let (x, z) = shape([0.0, -0.5, 0.0]);
         assert_eq!(x, z);
@@ -925,7 +533,7 @@ mod tests {
             size: 0.1,
             ..JET
         };
-        b.jet(&down, 1.0, &mut rng);
+        b.jet(&down, &PLAIN, &mut rng);
         let mut thrown = 0;
         for _ in 0..20 {
             b.tick(true, &PLAIN, &mut rng);
@@ -945,33 +553,39 @@ mod tests {
         }
         assert!((volume(&b) - 300.0).abs() < 3.0, "{}", volume(&b));
         // About as wide each way: a pool, not a line.
-        let far = |of: fn(&Film) -> i32| b.films.iter().map(|f| (of(f) - 8).abs()).max().unwrap();
-        let (x, z) = (far(|f| f.cell.a), far(|f| f.cell.b));
+        let cells = b.films.all();
+        let far = |of: fn(&Seen) -> i32| {
+            cells.iter().map(|f| (of(f) - 8).abs()).max().unwrap()
+        };
+        let (x, z) = (far(|f| f.3), far(|f| f.4));
         assert!((6..=16).contains(&x) && (6..=16).contains(&z), "{x} {z}");
-        assert!((150..=360).contains(&b.films.len()), "{}", b.films.len());
-        assert!(b.moving.len() < 30, "{} still move", b.moving.len());
-        assert!(b.patches.len() < b.films.len());
+        assert!((150..=360).contains(&cells.len()), "{}", cells.len());
+        assert!(b.films.moving() < 30, "{} still move", b.films.moving());
+        assert!(b.films.count() <= 9, "a rectangle for each block, not for each cell");
     }
     #[test]
-    fn double_detail_is_the_same_pool_in_smaller_cells() {
-        let pool = |fine: bool| {
+    fn a_pool_is_the_same_in_cells_of_any_size() {
+        let pool = |side: i32| {
             let (mut b, mut rng) = blood(800);
-            b.set_fine(fine);
+            b.films.set_side(side);
             for t in 0..500 {
                 if t < 100 {
                     b.seep([0.5, 0.0, 0.5], 3.0, 0x8A_0303, &PLAIN);
                 }
                 b.tick(true, &PLAIN, &mut rng);
             }
-            assert!((volume(&b) - 300.0).abs() < 3.0, "{}", volume(&b));
+            assert!((volume(&b) - 300.0).abs() < 3.0, "{side}: {}", volume(&b));
+            assert!(b.films.sound());
             b
         };
-        let (plain, fine) = (pool(false), pool(true));
-        let ratio = fine.films.len() as f64 / plain.films.len() as f64;
-        assert!((3.0..5.2).contains(&ratio), "{ratio} times the cells");
-        let mut b = plain;
-        b.set_fine(true);
-        assert!(b.films.is_empty(), "sizes don't mix");
+        let texels = |b: &Blood| b.films.all().len() as f64 * b.films.area();
+        let mut plain = pool(16);
+        for side in [8, 32, 64] {
+            let ratio = texels(&pool(side)) / texels(&plain);
+            assert!((0.6..1.4).contains(&ratio), "{side}: {ratio} times as wide");
+        }
+        plain.films.set_side(32);
+        assert!(plain.films.is_empty(), "sizes don't mix");
     }
     #[test]
     fn a_pool_drips_over_an_edge() {
@@ -981,9 +595,9 @@ mod tests {
             b.seep([0.5, 0.0, 0.5], 3.0, 0x8A_0303, &room);
             b.tick(true, &room, &mut rng);
         }
-        let low = b.films.iter().filter(|f| f.plane == -2.0).count();
+        let low = b.films.all().iter().filter(|f| f.2 == -2.0).count();
         assert!(low > 10, "{low} below");
-        assert!(b.films.iter().all(|f| f.plane < 0.0 || f.cell.a < 13));
+        assert!(b.films.all().iter().all(|f| f.2 < 0.0 || f.3 < 13));
     }
     #[test]
     fn blood_runs_down_a_wall_to_the_floor() {
@@ -992,15 +606,15 @@ mod tests {
             ..PLAIN
         };
         let (mut b, mut rng) = blood(800);
-        let (cell, plane) = Cell::at([3.0, 1.0, 0.5], [-1.0, 0.0, 0.0], false);
-        assert!(b.pour(cell, plane, 20.0, 0x8A_0303, &room));
+        let (cell, plane) = b.films.cell([3.0, 1.0, 0.5], [-1.0, 0.0, 0.0]);
+        assert!(b.films.land(cell, plane, 20.0, 0x8A_0303, &room));
         for _ in 0..400 {
             b.tick(true, &room, &mut rng);
         }
-        let wall = b.films.iter().filter(|f| f.cell.axis == 0);
-        let lowest = wall.map(|f| f.cell.a).min().unwrap();
+        let cells = b.films.all();
+        let lowest = cells.iter().filter(|f| f.0 == 0).map(|f| f.3).min().unwrap();
         assert_eq!(lowest, 0, "it reaches the bottom");
-        assert!(b.films.iter().any(|f| f.cell.axis == 1), "and the floor");
+        assert!(cells.iter().any(|f| f.0 == 1), "and the floor");
         assert!((volume(&b) - 20.0).abs() < 0.5, "{}", volume(&b));
     }
     #[test]
@@ -1010,7 +624,7 @@ mod tests {
             assert!(!b.films.is_empty());
             let room = Room { wet, ..PLAIN };
             let mut rng = Rng(9);
-            (0..FILM_LIFE as usize)
+            (0..4800)
                 .find(|_| {
                     b.tick(true, &room, &mut rng);
                     b.films.is_empty()
@@ -1035,11 +649,16 @@ mod tests {
     #[test]
     fn films_can_be_off_and_go_in_time() {
         assert!(run(120, false, &PLAIN).films.is_empty());
-        assert!(
-            run(200 + FILM_LIFE as usize, true, &PLAIN)
-                .films
-                .is_empty()
-        );
+        let after = |life: u32| {
+            let (mut b, mut rng) = blood(400);
+            b.films.life = life;
+            b.jet(&JET, &PLAIN, &mut rng);
+            for _ in 0..1500 {
+                b.tick(true, &PLAIN, &mut rng);
+            }
+            b.films.is_empty()
+        };
+        assert!(after(1200) && !after(0), "0 is for good");
     }
     #[test]
     fn a_broken_block_takes_its_blood_along() {
@@ -1057,41 +676,118 @@ mod tests {
     #[test]
     fn the_limits_hold() {
         let (mut b, mut rng) = blood(20);
+        b.films.most = 3;
         for _ in 0..200 {
-            b.jet(&JET, 1.0, &mut rng);
+            b.jet(&JET, &PLAIN, &mut rng);
             b.tick(true, &PLAIN, &mut rng);
             assert!(b.drops.len() <= 20 + 20, "{}", b.drops.len());
-            assert!(b.films.len() <= 20 * CELLS_PER_DROP);
-            assert_eq!(b.films.len(), b.index.len());
+            assert!(b.films.count() <= 3 && b.films.sound());
         }
     }
     #[test]
-    fn patches_cover_each_cell_once() {
-        let b = run(120, true, &PLAIN);
-        let area: f64 = b
-            .patches
-            .iter()
-            .map(|p| {
-                let d = sub(p.corners[2], p.corners[0]);
-                (d[0] * d[2]).abs() * SIDE * SIDE
-            })
-            .sum();
-        assert!((area - b.films.len() as f64).abs() < 1e-6, "{area}");
-        assert!(b.patches.len() < b.films.len());
+    fn patches_and_sheets_cover_what_shows() {
+        let mut b = run(120, true, &PLAIN);
+        let (mut area, mut sheets) = (0.0, 0.0);
+        let mut count = 0;
+        for slot in b.films.slots() {
+            let size = |q: &[V3; 4]| ((q[2][0] - q[0][0]) * (q[2][2] - q[0][2])).abs() * SIDE * SIDE;
+            sheets += size(&b.films.sheet(slot).unwrap().0);
+            let looks = b.films.changed(slot).unwrap().to_vec();
+            let shown = looks.iter().filter(|l| *l >> 24 > 0).count();
+            let own: f64 = b.films.patches(slot).iter().map(|p| size(&p.0)).sum();
+            assert!((own - shown as f64).abs() < 1e-6, "{own} {shown}");
+            area += own;
+            count += b.films.patches(slot).len();
+            b.films.took(slot);
+            assert!(b.films.changed(slot).is_none() && b.films.taken(slot));
+        }
+        let cells = b.films.all().len();
+        assert!((area - cells as f64).abs() < 1e-6, "{area}");
+        assert!(count < cells && sheets >= area);
     }
     #[test]
-    fn drops_face_the_eye() {
+    fn the_nearest_faces_are_shown_and_only_from_the_front() {
+        let b = run(120, true, &PLAIN);
+        let all = b.films.count();
+        assert!(all > 1);
+        assert_eq!(b.films.seen([0.5, 2.0, 0.5], 64.0, 1000).len(), all);
+        assert_eq!(b.films.seen([0.5, 2.0, 0.5], 64.0, 1).len(), 1);
+        assert!(b.films.seen([0.5, -2.0, 0.5], 64.0, 1000).is_empty());
+        assert!(b.films.seen([500.0, 2.0, 0.5], 64.0, 1000).is_empty());
+    }
+    #[test]
+    fn a_wound_against_a_wall_or_in_the_ground_still_bleeds() {
+        let room = Room { wall: true, ..PLAIN };
+        for (from, at) in [([2.8, 1.0, 0.5], [3.3, 1.0, 0.5]), ([0.5, 0.1, 0.5], [0.5, -0.1, 0.5]), ([0.5, -0.2, 0.5], [0.5, -0.3, 0.5])] {
+            let (mut b, mut rng) = blood(400);
+            b.jet(&Jet { from, at, ..JET }, &room, &mut rng);
+            assert!(b.drops.iter().all(|d| !room.solid(d.p)), "{at:?}");
+            let had = volume(&b);
+            for _ in 0..60 {
+                b.tick(true, &room, &mut rng);
+            }
+            assert!(b.films.volume() > had * 0.95, "{at:?}: {} of {had}", b.films.volume());
+        }
+    }
+    #[test]
+    fn a_burst_into_full_air_still_shows() {
+        let (mut b, mut rng) = blood(100);
+        b.jet(&Jet { count: 100, ..JET }, &PLAIN, &mut rng);
+        let before = b.drops.len();
+        b.jet(&JET, &PLAIN, &mut rng);
+        assert!(b.drops.len() > before && b.drops.len() <= 200);
+        for _ in 0..200 {
+            b.jet(&JET, &PLAIN, &mut rng);
+        }
+        assert!(b.drops.len() <= 200);
+    }
+    #[test]
+    fn no_landing_is_lost_however_many_come_at_once() {
+        let (mut b, mut rng) = blood(4000);
+        b.films.set_side(32);
+        // A floor with posts on it, where every cell has to be asked for.
+        struct Rough(Room);
+        impl Ground for Rough {
+            fn meets(&self, from: V3, to: V3) -> Option<(V3, V3)> {
+                self.0.meets(from, to)
+            }
+            fn buried(&self, at: V3) -> bool {
+                self.0.buried(at)
+            }
+            fn spot(&self, at: V3, n: V3) -> Spot {
+                let inner = at[0].rem_euclid(1.0) > 0.02;
+                if inner { self.0.spot(at, n) } else { Spot::Blocked }
+            }
+            fn light(&self, _: V3) -> f32 {
+                1.0
+            }
+            fn wet(&self, _: V3) -> Wet {
+                Wet::Dry
+            }
+        }
+        let room = Rough(PLAIN);
+        b.jet(&Jet { count: 3000, spread: 0.8, size: 0.08, ..JET }, &room, &mut rng);
+        let had = volume(&b);
+        for _ in 0..200 {
+            b.tick(true, &room, &mut rng);
+        }
+        assert!(volume(&b) > had * 0.97, "{} of {had}", volume(&b));
+    }
+    #[test]
+    fn drops_face_the_eye_and_never_get_too_thin() {
         let eye = [0.0, 1.6, -5.0];
-        let mut quads = Vec::new();
-        run(4, true, &PLAIN).draw(eye, 0.5, 64.0, |q, c| quads.push((q, c)));
-        assert_eq!(quads.len(), 50);
-        for (q, _) in &quads {
+        let mut all = Vec::new();
+        run(4, true, &PLAIN).streaks(eye, 0.5, 64.0, |s| all.push(s));
+        assert_eq!(all.len(), 50);
+        for s in &all {
+            let q = s.quad(eye);
             let n = cross(sub(q[1], q[0]), sub(q[2], q[1]));
             assert!(len(n) > 1e-6, "no drop is drawn edge on");
+            assert!(s.wide >= len(sub(s.at, eye)) * THIN);
         }
-        quads.clear();
-        run(120, true, &PLAIN).draw([500.0, 0.0, 0.0], 0.5, 64.0, |q, c| quads.push((q, c)));
-        assert!(quads.is_empty());
+        all.clear();
+        run(4, true, &PLAIN).streaks([500.0, 0.0, 0.0], 0.5, 64.0, |s| all.push(s));
+        assert!(all.is_empty());
     }
     #[test]
     fn light() {

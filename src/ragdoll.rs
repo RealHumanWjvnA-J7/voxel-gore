@@ -11,6 +11,7 @@
 use crate::carve::Fragment;
 use crate::math::{Pose, Quat, V3, add, cross, dot, len, mul, norm_or, sub};
 use crate::model::Role;
+use crate::nerve::{Drive, Effort, Felt, Life, Nerves};
 use crate::voxel::{Bits, BodyState, Layout, Mat, pieces, texels};
 
 pub const TICK: f64 = 0.05;
@@ -215,6 +216,13 @@ pub struct Ragdoll {
     still: u32,
     touched: bool,
     pub asleep: bool,
+    /// What still moves it, and for how many ticks it has.
+    nerves: Option<Nerves>,
+    pub lived: u32,
+    /// Ticks it has moved by its weight alone, which is what it may come to rest by.
+    limp: u32,
+    /// By piece: it touched a block in the last tick.
+    feet: Vec<bool>,
     /// How much of its weight water carries: more than 1 floats.
     pub float: f64,
 }
@@ -319,14 +327,47 @@ impl Ragdoll {
             })
             .collect();
         Self {
+            feet: vec![false; bodies.len()],
             bodies,
             links,
             ticks: 0,
             still: 0,
             touched: false,
             asleep: false,
+            nerves: None,
+            lived: 0,
+            limp: 0,
             float: 1.05,
         }
+    }
+
+    /// Gives it the nerves of a body that has just died, or has lived on for `lived` ticks.
+    pub fn enliven(&mut self, nerves: Option<Nerves>, lived: u32) {
+        (self.nerves, self.lived) = (nerves, lived);
+    }
+    /// The nerves this ragdoll of `parts` has if its body died this moment ([`Nerves::new`]).
+    pub fn nerves_of(
+        &self,
+        layout: &Layout,
+        parts: &Assembly,
+        scale: f64,
+        life: &Life,
+    ) -> Option<Nerves> {
+        let coms: Vec<V3> = self.bodies.iter().map(|b| b.com).collect();
+        Nerves::new(layout, parts, &coms, scale / 16.0, life)
+    }
+    pub fn alive(&self) -> bool {
+        self.nerves.as_ref().is_some_and(|n| self.lived < n.life)
+    }
+    /// The middle of the body and how fast it goes.
+    #[cfg(test)]
+    pub fn middle(&self) -> (V3, V3) {
+        let mass: f64 = self.bodies.iter().map(|b| 1.0 / b.inv_mass).sum();
+        let sum = |f: fn(&Body) -> V3| {
+            let all = self.bodies.iter().map(|b| mul(f(b), 1.0 / b.inv_mass / mass));
+            all.fold([0.0; 3], add)
+        };
+        (sum(|b| b.pose.p), sum(|b| b.vel))
     }
 
     /// The ragdoll of `parts`, cut from this one's pieces: `from` tells which of these each new
@@ -397,14 +438,35 @@ impl Ragdoll {
         }
         self.ticks += 1;
         let h = TICK / SUBSTEPS as f64;
+        let alive = self.alive();
+        let effort = match &self.nerves {
+            Some(nerves) if alive => {
+                let felt = self.bodies.iter().zip(&self.feet).map(|(b, t)| Felt {
+                    p: b.pose.p,
+                    q: b.pose.q,
+                    v: b.vel,
+                    touches: *t,
+                    mass: 1.0 / b.inv_mass,
+                });
+                let felt: Vec<Felt> = felt.collect();
+                nerves.plan(self.lived, &felt)
+            }
+            _ => Effort::default(),
+        };
+        self.lived += u32::from(alive);
+        self.limp += u32::from(!alive);
+        let limp = self.limp;
+        self.feet.fill(false);
         // Muscle and gristle: a joint resists turning, and a body that has all but come to rest
         // is let come to rest. Without this, thin limbs under a joint limit tremble for ever.
         let slow = self
             .bodies
             .iter()
             .all(|b| len(b.vel) < 1.5 && len(b.spin) < 10.0);
-        let soothe = if slow && self.touched {
-            12.0 + f64::from(self.ticks) * 0.4 + f64::from(self.ticks.saturating_sub(60)) * 1.5
+        let soothe = if alive {
+            1.0
+        } else if slow && self.touched {
+            12.0 + f64::from(limp) * 0.4 + f64::from(limp.saturating_sub(60)) * 1.5
         } else {
             0.0
         };
@@ -417,6 +479,21 @@ impl Ragdoll {
             .enumerate()
             .filter(|(i, b)| *i < 64 && wet(b.pose.p))
             .fold(0, |w, (i, _)| w | 1 << i);
+        // The blocks each piece can reach in this tick: most bodies are in reach of many, and each
+        // of their pieces of few.
+        let mut close: Vec<Solid> = Vec::with_capacity(self.bodies.len() * 6);
+        let near: Vec<std::ops::Range<usize>> = self
+            .bodies
+            .iter()
+            .map(|b| {
+                let start = close.len();
+                let far = len(b.lo).max(len(b.hi)) + (len(b.vel) + 4.0).min(MAX_SPEED) * TICK + 0.25;
+                let p = b.pose.p;
+                let meets = |s: &&Solid| (0..3).all(|a| p[a] + far > s[a] && p[a] - far < s[a + 3]);
+                close.extend(solids.iter().filter(meets));
+                start..close.len()
+            })
+            .collect();
         for _ in 0..SUBSTEPS {
             for (i, b) in self.bodies.iter_mut().enumerate() {
                 b.before = b.pose;
@@ -426,7 +503,7 @@ impl Ragdoll {
                 } else {
                     GRAVITY
                 };
-                b.vel[1] -= g * h;
+                b.vel[1] -= g * h * if water { 1.0 } else { 1.0 - effort.lift };
                 let (drag, spin_drag) = if water {
                     (3.0, 4.0)
                 } else {
@@ -437,13 +514,19 @@ impl Ragdoll {
                 b.pose.p = add(b.pose.p, mul(b.vel, h));
                 b.pose.q = b.pose.q.nudged(mul(b.spin, h));
             }
+            for d in effort.drives.iter().flatten() {
+                self.drive(d, h);
+            }
             for l in 0..self.links.len() {
                 self.solve_link(l);
             }
             let mut touched = false;
-            for b in &mut self.bodies {
+            for ((b, foot), near) in self.bodies.iter_mut().zip(&mut self.feet).zip(&near) {
                 let into = b.vel;
-                let hit = contacts(b, solids);
+                // What its own muscles and joints did to it, before the ground answers.
+                let own = mul(sub(b.pose.p, b.before.p), 1.0 / h);
+                let hit = contacts(b, &close[near.clone()]);
+                *foot |= hit.is_some();
                 b.vel = mul(sub(b.pose.p, b.before.p), 1.0 / h);
                 let turned = b.pose.q.then_local(b.before.q.conj());
                 b.spin = mul(turned.to_vec(), 1.0 / h);
@@ -457,7 +540,8 @@ impl Ragdoll {
                     } else {
                         // What correcting an overlap added is no speed of its own.
                         let now = dot(b.vel, n);
-                        b.vel = sub(b.vel, mul(n, now.max(0.0)));
+                        let lifts = if alive { dot(own, n).max(0.0) + 0.6 } else { 0.0 };
+                        b.vel = sub(b.vel, mul(n, (now - lifts).max(0.0)));
                         b.spin = mul(b.spin, 1.0 - 6.0 * h);
                     }
                 }
@@ -481,8 +565,8 @@ impl Ragdoll {
         if !calm {
             self.bodies.iter_mut().for_each(|b| b.mark = b.pose);
         }
-        self.still = if calm { self.still + 1 } else { 0 };
-        self.asleep = !sound || self.still >= REST_TICKS || self.ticks >= MAX_TICKS;
+        self.still = if calm && !alive { self.still + 1 } else { 0 };
+        self.asleep = !sound || self.still >= REST_TICKS || limp >= MAX_TICKS;
         if self.asleep {
             self.bodies.iter_mut().for_each(|b| {
                 (b.vel, b.spin) = ([0.0; 3], [0.0; 3]);
@@ -490,6 +574,32 @@ impl Ragdoll {
                     b.pose = b.before;
                 }
             });
+        }
+    }
+
+    /// A muscle's pull: turns one piece towards where it is wanted, against the other.
+    fn drive(&mut self, d: &Drive, h: f64) {
+        let b = &self.bodies[d.b];
+        let now = b.pose.q.rotate(d.axis);
+        let off = cross(now, d.to);
+        let (s, c) = (len(off), dot(now, d.to));
+        if s < 1e-6 {
+            return;
+        }
+        let n = mul(off, 1.0 / s);
+        let inv = |b: &Body| {
+            let c = b.pose.q.unrotate(n);
+            (0..3).map(|i| c[i] * c[i] * b.inv_inertia[i]).sum::<f64>()
+        };
+        let against = d.a.map(|a| &self.bodies[a]);
+        let spin = dot(sub(b.spin, against.map_or([0.0; 3], |a| a.spin)), n);
+        // A spring with as much damping as stops it from swinging past.
+        let pull = d.gain * s.atan2(c) - 1.8 * d.gain.sqrt() * spin * h;
+        let w = inv(b) + against.map_or(0.0, inv);
+        let turn = mul(n, pull.clamp(-d.most, d.most) / w.max(1e-9));
+        self.bodies[d.b].turn(turn);
+        if let Some(a) = d.a {
+            self.bodies[a].turn(mul(turn, -1.0));
         }
     }
 
@@ -724,6 +834,98 @@ mod tests {
             assert!(high < top, "{} is still at {high}", s.kind);
             assert!(top < 6.0, "{} flew to {top}", s.kind);
         }
+    }
+    const LONG: Life = Life { seconds: 5.0, seed: 1, wound: None, hard: 0.0 };
+    fn dying(kind: &str, seconds: f64, seed: u32, push: V3) -> Ragdoll {
+        let (l, b) = body(kind);
+        let scale = crate::model::SPECIES[l.species].scale;
+        let parts = assemble(l, &b, true);
+        let mut r = Ragdoll::new(l, &parts, &Stand { scale, ..STAND });
+        let life = Life { seconds, seed, wound: Some([1.0, 6.0, -2.0]), hard: len(push) };
+        r.enliven(r.nerves_of(l, &parts, scale, &life), 0);
+        r.strike([0.0, 1.0 * scale, 0.0], push, 0.0);
+        r
+    }
+    #[test]
+    fn a_dying_body_stays_up_a_while_then_falls_and_lies_still() {
+        let solids = floor();
+        let head = |r: &Ragdoll| r.bodies.iter().map(|b| b.pose.p[1]).fold(0.0, f64::max);
+        let (mut alive, mut limp) = (0, 0);
+        for seed in 0..12 {
+            for (seconds, up) in [(6.0, &mut alive), (0.0, &mut limp)] {
+                let mut r = dying("minecraft:zombie", seconds, seed, [0.0, 0.3, -2.0]);
+                for _ in 0..12 {
+                    r.tick(&solids, |_| false);
+                }
+                *up += u32::from(head(&r) > 1.35);
+                settle(&mut r, &solids);
+                assert!(head(&r) < 1.0, "seed {seed}: still up at {}", head(&r));
+                assert!(r.ticks < r.lived + MAX_TICKS, "seed {seed} never lay still");
+            }
+        }
+        assert!(alive >= 7 && limp == 0, "{alive} and {limp} of 12 were up");
+    }
+    #[test]
+    fn every_dying_body_holds_together_and_goes_nowhere_far() {
+        let solids = floor();
+        for s in crate::model::SPECIES {
+            let mut r = dying(s.kind, 4.0, 5, [1.0, 0.3, -1.5]);
+            let (mut worst, mut fast) = (0.0_f64, 0.0_f64);
+            while !r.asleep {
+                r.tick(&solids, |_| false);
+                worst = worst.max(r.gap());
+                let (at, v) = r.middle();
+                assert!(at[1] < 2.6 * s.scale && at[0].hypot(at[2]) < 4.5, "{} at {at:?}", s.kind);
+                fast = fast.max(len(v));
+            }
+            assert!(worst < 0.16, "{} came {worst} apart", s.kind);
+            assert!(fast < 12.0, "{} went {fast}", s.kind);
+            assert!(lowest(&r) > -0.08, "{} sank to {}", s.kind, lowest(&r));
+        }
+    }
+    #[test]
+    fn it_writhes_on_the_ground_and_a_limp_one_does_not() {
+        let solids = floor();
+        let moved = |seconds: f64| {
+            let mut r = dying("minecraft:player", seconds, 3, [0.0, 0.5, -9.0]);
+            for _ in 0..45 {
+                r.tick(&solids, |_| false);
+            }
+            let mut way = 0.0;
+            for _ in 0..40 {
+                let was: Vec<V3> = r.bodies.iter().map(|b| b.pose.p).collect();
+                r.tick(&solids, |_| false);
+                way += r.bodies.iter().zip(&was).map(|(b, w)| len(sub(b.pose.p, *w))).sum::<f64>();
+            }
+            way
+        };
+        let (alive, limp) = (moved(8.0), moved(0.0));
+        assert!(alive > 1.0 && limp < 0.1, "{alive} {limp}");
+    }
+    #[test]
+    fn without_its_brain_a_body_is_limp() {
+        let (l, whole) = body("minecraft:cow");
+        let nerves = |b: &BodyState| {
+            let parts = assemble(l, b, true);
+            let r = Ragdoll::new(l, &parts, &STAND);
+            r.nerves_of(l, &parts, 1.0, &LONG)
+        };
+        assert!(nerves(&whole).is_some());
+        let mut shot = whole.clone();
+        let brain: Vec<usize> = (0..l.parts[1].len()).filter(|&i| l.parts[1].mats[i] == Mat::Organ).collect();
+        brain.iter().take(brain.len() / 2).for_each(|&i| shot.parts[1].gone.set(i, true));
+        assert!(nerves(&shot).is_none(), "half its brain is gone");
+        let mut headless = whole.clone();
+        headless.lose(l, 1);
+        assert!(nerves(&headless).is_none());
+        // Its head cut from the trunk: the head may live, the body doesn't move.
+        let parts = assemble(l, &whole, false);
+        let r = Ragdoll::new(l, &parts, &STAND);
+        assert!(r.nerves_of(l, &parts, 1.0, &LONG).is_none());
+        let (g, golem) = body("minecraft:iron_golem");
+        let parts = assemble(g, &golem, true);
+        let r = Ragdoll::new(g, &parts, &STAND);
+        assert!(r.nerves_of(g, &parts, 1.0, &LONG).is_none());
     }
     #[test]
     fn double_detail_weighs_and_falls_the_same() {
