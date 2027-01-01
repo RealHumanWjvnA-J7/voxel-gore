@@ -29,6 +29,8 @@ const LOOK: u64 = 10;
 const MOST: usize = 600;
 /// How long one lies that won't get up, in seconds, before it gives in.
 const GIVES_IN: f64 = 32.0;
+/// One lower than this dies of a hit that takes its health, as the game has it.
+const TINY: f64 = 0.55;
 /// How far off others see what happens, in blocks.
 const SEES: f64 = 9.0;
 /// The share of its health one has that stood up again.
@@ -172,8 +174,9 @@ impl World {
                 w.health = health + hit.damage * LIMBS as f32;
             }
         }
-        // Far more than it could bear.
-        let crushed = hit.spared && f64::from(hit.damage) > f64::from(hit.max_health) * 1.6;
+        // Far more than it could bear; and nobody steps on a silverfish twice.
+        let tiny = e.dimensions(host).is_some_and(|d| d[1] < TINY);
+        let crushed = hit.spared && (tiny || f64::from(hit.damage) > f64::from(hit.max_health) * 1.6);
         match fate {
             Fate::Dies => kill(host, e, &hit.damage_type, by),
             _ if crushed => kill(host, e, &hit.damage_type, by),

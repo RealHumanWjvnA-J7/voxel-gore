@@ -376,6 +376,67 @@ impl Model {
         Fit { slots, skin: Skin::new(skins), extras }
     }
 
+    /// Where bone `i` rests, seen from the root: a model is scaled as a whole at its root, and a body's
+    /// own boxes aren't.
+    fn rest_in_root(&self, i: usize) -> Placed {
+        match self.bones[i].parent {
+            None => Placed::rigid(Pose { p: [0.0; 3], q: Quat::IDENTITY }),
+            Some(p) => self.rest_in_root(p).then(&self.bones[i].rest),
+        }
+    }
+    /// What each part of a body hangs on whose boxes are only near the model's: the bone of its name, or
+    /// else the one whose boxes its middle is in or nearest to.
+    pub fn near(&self, defs: &[PartDef]) -> Vec<Option<Slot>> {
+        let bone = |def: &PartDef| {
+            if let Some(i) = self.find(def.name) {
+                return Some(i);
+            }
+            let b = &def.boxes[0];
+            let mid = def.rest().apply(std::array::from_fn(|a| f64::from(b.min[a]) + f64::from(b.size[a]) * 0.5));
+            let far = |i: usize| {
+                let at = self.rest_in_root(i);
+                let all = self.bones[i].boxes.iter().map(|c| {
+                    let (lo, hi) = c.span(|v| at.apply(v));
+                    let off: V3 = std::array::from_fn(|a| (lo[a] - mid[a]).max(mid[a] - hi[a]).max(0.0));
+                    len(off)
+                });
+                all.fold(f64::INFINITY, f64::min)
+            };
+            let best = (0..self.bones.len()).filter(|i| !self.bones[*i].boxes.is_empty()).map(|i| (far(i), i)).min_by(|a, b| a.0.total_cmp(&b.0));
+            best.filter(|b| b.0 < 12.0).map(|b| b.1)
+        };
+        defs.iter()
+            .map(|def| {
+                let bone = bone(def)?;
+                let (at, rest) = (self.rest_in_root(bone).pose, def.rest());
+                let to = Pose { p: at.unapply(rest.p), q: at.q.conj().then_local(rest.q) };
+                Some(Slot { bone, to, missing: Vec::new() })
+            })
+            .collect()
+    }
+    /// How far off `from`, towards `way`, the surface of what moves with a part is, as it rests: both in
+    /// the part's frame. None where the model has nothing within `reach` of it.
+    pub fn surface(&self, slot: &Slot, from: V3, way: V3, reach: f64) -> Option<f64> {
+        let host = self.rest_in_root(slot.bone).pose;
+        let mut best: Option<f64> = None;
+        for (i, bone) in self.bones.iter().enumerate().filter(|b| self.under(b.0, &[slot.bone])) {
+            let here = self.rest_in_root(i).pose;
+            // From the part's frame into this bone's.
+            let point = |v: V3| here.unapply(host.apply(slot.to.apply(v)));
+            let (o, d) = (point(from), sub(point(crate::math::add(from, way)), point(from)));
+            for c in &bone.boxes {
+                let start = sub(o, mul(d, reach));
+                let Some((near, far)) = crate::math::ray_box(start, d, c.lo, c.hi) else { continue };
+                // Flat ones, such as a bee's wings, count too.
+                let at = far.max(near) - reach;
+                if at.abs() <= reach {
+                    best = Some(best.map_or(at, |b| b.max(at)));
+                }
+            }
+        }
+        best
+    }
+
     /// Whether a bone can be `def` by what it and those it hangs on are called: how unlikely it
     /// is, or none when it is another part.
     fn names(&self, bone: usize, def: &PartDef, defs: &[PartDef]) -> Option<f64> {

@@ -1599,6 +1599,11 @@ impl Scene {
         if let Some(skin) = skin {
             let reshaped = pack.is_none() && self.reshaped(host, species);
             let mut w = wounds(layout, &state, species, texture, &skin, reshaped, pack);
+            if SPECIES[species].loose
+                && let Some(model) = rigs.get(rig)
+            {
+                paint_near(&mut w, model);
+            }
             (w.rig, w.strange) = (rig, strange);
             self.fall_out_of(id, old.as_ref(), &w);
             self.uncover(host, id, &w, main, &clothes);
@@ -2464,6 +2469,23 @@ fn mouths<'a>(pieces: impl Iterator<Item = (usize, &'a [Quad])>) -> Vec<Mouth> {
 }
 
 /// Places a wounded body bleeds from when its wounds themselves aren't drawn.
+/// Paints the wounds of a living creature on the game's own model, where its body is only near that one.
+fn paint_near(w: &mut Wounds, rig: &Rig) {
+    let s = &SPECIES[w.species];
+    // These mostly have their arms crossed, which is another part, and the ones that hang are hidden.
+    let crossed = ["vindicator", "evoker", "illusioner"].contains(&s.kind.trim_start_matches("minecraft:"));
+    for (part, p) in w.state.parts.iter().enumerate().filter(|(_, p)| p.gone.any()) {
+        let arm = matches!(s.body.parts[part].role, Role::Arm(_));
+        let Some(slot) = rig.near.get(part).and_then(Option::as_ref).filter(|_| !(crossed && arm)) else { continue };
+        let mut quads = Vec::new();
+        crate::mesh::painted_near(w.layout, part, &p.gone, |at, way| rig.model.surface(slot, at, way, 3.0), &mut quads);
+        if !quads.is_empty() {
+            let ready = [ready(&quads), Vec::new()];
+            w.parts.push(PartMesh { part, over: true, quads, hanging: Vec::new(), ready, hinge: [0.0; 3], down: [0.0; 3] });
+        }
+    }
+}
+
 fn open_at(layout: &Layout, state: &BodyState) -> Vec<Mouth> {
     let mut all = Vec::new();
     for (piece, (p, s)) in layout.parts.iter().zip(&state.parts).enumerate() {
@@ -3105,7 +3127,7 @@ mod tests {
         let plain = crate::rig::Model::vanilla(&tree);
         let model = plain.packed("minecraft:zombie", "optifine/cem", crate::rig::tests::LIVELY, &mut |_| None).unwrap();
         let fit = Some(model.fit(body.parts, skin_of(&tree, body).as_ref()));
-        let rigs = Arc::new(vec![Rig { model: plain, fit: None }, Rig { model, fit }]);
+        let rigs = Arc::new(vec![Rig { model: plain, fit: None, near: Vec::new() }, Rig { model, fit, near: Vec::new() }]);
         let l = Layout::of(i, 1);
         let mut state = BodyState::whole(l);
         let g = &l.parts[1].grids[0];

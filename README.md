@@ -73,7 +73,7 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 | Players and like them | players (wide and slim), zombie, husk, drowned, zombified piglin, piglin, piglin brute, skeleton, stray, bogged, wither skeleton, enderman |
 | Others | spider, cave spider, villager, wandering trader, witch, pig, cow, mooshroom, sheep, chicken, creeper, iron golem, slime |
 
-| Bodies once dead | |
+| Bodies near the game's | |
 |---|---|
 | Animals | horse, donkey, mule, skeleton and zombie horse, llama, trader llama, camel, camel husk, goat, wolf, fox, cat, ocelot, rabbit, polar bear, panda, turtle, armadillo |
 | Monsters | hoglin, zoglin, zombie villager, frostbite, parched, pillager, vindicator, evoker, illusioner, magma cube, ravager, vex, phantom, ghast, blaze, breeze, shulker, silverfish, endermite, guardian, elder guardian, warden, wither, giant |
@@ -81,8 +81,8 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 | More | sniffer, strider, snow golem, copper golem, sulfur cube, mannequin |
 | Babies | of every creature in both tables, at half size |
 
-These bleed while they live, and their wounds, lost limbs and ragdoll show when they die. Their shapes are close to the
-game's, not exact. Blazes burn inside, snow golems crumble, wardens are of sculk, and allays, vexes and breezes of light.
+While they live their wounds are painted on the game's own model, and no limb comes off; that shows when they die. Their
+shapes are close to the game's, not exact. Blazes burn inside, snow golems crumble, wardens are of sculk, and allays, vexes and breezes of light.
 The ender dragon and the creaking, and every mod's creatures, bleed when hit and otherwise die as usual. So does a
 creature of the first table whose own model isn't the one this mod knows, and the console says so.
 
@@ -167,7 +167,7 @@ Every mob has them. Look at one within 20 blocks and the panel shows them; **U**
 For mobs of the two tables below, except slimes, golems and bosses, **weapons no longer kill by health**:
 
 - A destroyed brain or heart, or too little blood, kills, however much health there was. So does bleeding, later.
-- A weapon that takes the last of their health knocks them down. What their wounds are decides whether they get up.
+- A weapon that takes the last of their health knocks them down; what is lower than half a block just dies. What their wounds are decides whether they get up.
 - Limbs cost less health than the trunk. On zombies only brain, spine and being cut to pieces count: they need no blood.
 - One that lies dies after half as much harm again, or by itself after half a minute.
 - Pain and lost blood slow them.

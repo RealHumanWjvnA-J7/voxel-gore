@@ -3,7 +3,7 @@ use super::{Frame, Scene, gait, main_layer, posed_part};
 use crate::math::{Pose, V3, mul};
 use crate::mesh::{Skin, skin_near, skin_of};
 use crate::model::{SPECIES, Species};
-use crate::rig::{Fit, Model, Placed, files};
+use crate::rig::{Fit, Model, Placed, Slot, files};
 use crate::voxel::{Bits, Layout};
 use mod_api::{ClientHost, FrameModelPoseEdit, Holder, Identifier, PackType, PosedParts};
 use std::sync::Arc;
@@ -16,6 +16,8 @@ pub struct Rig {
     pub model: Model,
     /// Where a body's parts are in a pack's.
     pub fit: Option<Fit>,
+    /// What the parts hang on of a body that is only near this model.
+    pub near: Vec<Option<Slot>>,
 }
 /// How a creature was drawn last.
 pub struct Live {
@@ -52,7 +54,12 @@ impl Scene {
                 String::from_utf8(host.resource(PackType::ClientResources, &id)?).ok()
             };
             out.extend(packed(&own, s, plain.as_ref(), &read));
-            out.insert(0, Rig { model: own, fit: None });
+            out.insert(0, Rig { model: own, fit: None, near: Vec::new() });
+        }
+        if s.loose {
+            for r in &mut out {
+                r.near = r.model.near(s.body.parts);
+            }
         }
         let out = Arc::new(out);
         self.rigs.insert(species, out.clone());
@@ -119,7 +126,10 @@ impl Scene {
             return body.parts.iter().map(|d| Some(Placed::rigid(by_hand(d)))).collect();
         };
         let part = |(i, def): (usize, &crate::model::PartDef)| {
-            let slot = rig.fit.as_ref().and_then(|f| f.slots[i].as_ref());
+            let slot = match rig.near.get(i) {
+                Some(near) => Some(near.as_ref()?),
+                None => rig.fit.as_ref().and_then(|f| f.slots[i].as_ref()),
+            };
             match slot {
                 Some(s) => Some(rig.model.place(s.bone, &live.now).then(&Placed::rigid(s.to))),
                 None => Some(rig.model.place(rig.model.find(def.name)?, &live.now)),
@@ -158,7 +168,7 @@ fn packed(own: &Model, s: &Species, plain: Option<&Skin>, read: &dyn Fn(&str) ->
                     match own.packed(s.kind, &folder, &text, &mut |p| read(p)) {
                         Some(model) => {
                             let fit = Some(model.fit(s.body.parts, plain));
-                            out.push(Rig { model, fit });
+                            out.push(Rig { model, fit, near: Vec::new() });
                         }
                         None => crate::note(&format!("{folder}/{name}{number}.jem could not be read")),
                     }
@@ -199,4 +209,75 @@ pub fn middle(sides: &[crate::rig::Side]) -> V3 {
     let all = sides.iter().flat_map(|s| s.at);
     let sum = all.fold([0.0; 3], crate::math::add);
     mul(sum, 0.25 / sides.len().max(1) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::{len, sub};
+    use crate::model::species_index;
+    use mod_api::{CubeListBuilder, LayerDefinition, MeshDefinition, PartPose};
+
+    /// A guardian as the game has it: one part for all of its body, scaled at its root.
+    fn guardian(scale: f32) -> Model {
+        let mut mesh = MeshDefinition::new();
+        let root = mesh.root();
+        let cubes = CubeListBuilder::create().tex_offs(0, 0).add_box([-6.0, 10.0, -8.0], [12.0, 12.0, 16.0]).add_box([-8.0, 10.0, -6.0], [2.0, 12.0, 12.0]);
+        let head = mesh.add_or_replace_child(root, "head", cubes, PartPose::ZERO);
+        let tail = CubeListBuilder::create().tex_offs(0, 0).add_box([-2.0, 14.0, 7.0], [4.0, 4.0, 8.0]);
+        mesh.add_or_replace_child(head, "tail0", tail, PartPose::ZERO);
+        let mut tree = LayerDefinition::create(mesh, 64, 64).bake_root();
+        let mut pose = PartPose::offset_and_rotation(0.0, 24.016 * (1.0 - scale), 0.0, 0.0, 0.0, 0.0);
+        (pose.x_scale, pose.y_scale, pose.z_scale) = (scale, scale, scale);
+        tree = mod_api::ModelPart::new(tree.polygons.clone(), tree.children().map(|(n, c)| (n.to_owned(), c.clone())).collect(), pose);
+        Model::vanilla(&tree)
+    }
+    #[test]
+    fn a_body_of_other_parts_finds_what_it_hangs_on() {
+        let s = &SPECIES[species_index("minecraft:elder_guardian").unwrap()];
+        let model = guardian(2.35);
+        let near = model.near(s.body.parts);
+        let name = |i: usize| near[i].as_ref().map(|n| model.bones[n.bone].name.as_str());
+        let at = |n: &str| s.body.parts.iter().position(|p| p.name == n).unwrap();
+        // The trunk this mod made of its back half is the game's one part too.
+        assert_eq!((name(at("body")), name(at("head")), name(at("tail0"))), (Some("head"), Some("head"), Some("tail0")));
+        // At rest every place of a part is where its own boxes say, as large as the model is.
+        let rest = model.resting();
+        for (def, slot) in s.body.parts.iter().zip(&near) {
+            let slot = slot.as_ref().unwrap();
+            let v = [1.0, -2.0, 3.0];
+            let there = model.place(slot.bone, &rest).then(&Placed::rigid(slot.to)).apply(v);
+            let own = def.rest().apply(v);
+            let want = [own[0] * 2.35, own[1] * 2.35 + 24.016 * (1.0 - 2.35), own[2] * 2.35];
+            assert!(len(sub(there, want)) < 1e-4, "{}: {there:?} {want:?}", def.name);
+        }
+    }
+    #[test]
+    fn wounds_lie_on_the_model_s_own_surface() {
+        let i = species_index("minecraft:guardian").unwrap();
+        let model = guardian(1.0);
+        let parts = SPECIES[i].body.parts;
+        let near = model.near(parts);
+        let layout = Layout::of(i, 1);
+        let head = parts.iter().position(|p| p.name == "head").unwrap();
+        let slot = near[head].as_ref().unwrap();
+        let (mut quads, mut gone) = (Vec::new(), Bits::new(layout.parts[head].len()));
+        // All of its skin.
+        (0..layout.parts[head].len()).for_each(|i| gone.set(i, layout.parts[head].mats[i] == crate::voxel::Mat::Skin));
+        crate::mesh::painted_near(layout, head, &gone, |at, way| model.surface(slot, at, way, 3.0), &mut quads);
+        assert!(!quads.is_empty());
+        let rest = parts[head].rest();
+        let (mut front, mut side) = (f64::INFINITY, f64::INFINITY);
+        for q in &quads {
+            for c in q.corners.map(|c| rest.apply(c)) {
+                (front, side) = (front.min(c[2]), side.min(c[0]));
+            }
+        }
+        // Its face is at z -8 and its right side at x -8, where this mod's box ends at -8 and -7.
+        assert!((front + 8.15).abs() < 0.06 && (side + 8.15).abs() < 0.06, "{front} {side}");
+        // Nothing is painted where the model has nothing.
+        quads.clear();
+        crate::mesh::painted_near(layout, head, &gone, |_, _| None, &mut quads);
+        assert!(quads.is_empty());
+    }
 }

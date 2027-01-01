@@ -116,6 +116,9 @@ Set the same preset in the rules file and the settings page. In each cell, check
       show in it, in place, and not through walls. By day, at night and under a shader pack.
 - [ ] One of each that is new in 0.11: ghast, blaze, bee, squid, cod, phantom, warden, ravager, snow golem, shulker. It is hit where
       you aim, its body looks like it, and comes to rest. A happy ghast with riders. A bat that comes round and flies off.
+- [ ] Shoot a horse, a wolf, a pillager and a ghast, and don't kill them: holes show where they were hit, on the skin, go with it as
+      it walks, and none float beside it.
+- [ ] One hit that takes all its health kills a silverfish and a cod at once.
 - [ ] The wither and the warden fight on until their health is gone.
 
 - [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and

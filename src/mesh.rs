@@ -397,6 +397,65 @@ pub fn painted(
     }
 }
 
+/// The wounds of a part that is only near the model's, drawn over the living creature: `surface` gives how
+/// far off a cell's middle the model's own surface is, towards the side it faces, or none where there is
+/// none to draw on.
+pub fn painted_near(
+    layout: &Layout,
+    part: usize,
+    gone: &Bits,
+    surface: impl Fn(V3, V3) -> Option<f64>,
+    out: &mut Vec<Quad>,
+) {
+    let most = 32 / halves(layout.vs).min(2);
+    let p = &layout.parts[part];
+    let mut mask: Vec<Option<(Paint, bool, i32)>> = Vec::new();
+    for g in &p.grids {
+        for f in 0..6 {
+            let (axis, up) = (f / 2, f % 2 == 1);
+            let [s, t] = plane(axis);
+            let (ns, nt) = (g.n[s], g.n[t]);
+            let mut way = [0.0; 3];
+            way[axis] = if up { 1.0 } else { -1.0 };
+            mask.clear();
+            mask.resize(ns * nt, None);
+            for (i, j) in (0..nt).flat_map(|j| (0..ns).map(move |i| (i, j))) {
+                let cell = |deep: usize| {
+                    let mut c = [0; 3];
+                    (c[axis], c[s], c[t]) = (if up { g.n[axis] - 1 - deep } else { deep }, i, j);
+                    c
+                };
+                let at = |deep: usize| g.index(cell(deep));
+                if !gone.get(at(0)) {
+                    continue;
+                }
+                let floor = (1..g.n[axis]).find(|&d| !gone.get(at(d)));
+                let paint = match floor.map(|d| p.mats[at(d)]) {
+                    Some(Mat::Bone) => Paint::Bone,
+                    Some(Mat::Skin) if layout.tissue.solid() => Paint::Bone,
+                    Some(Mat::Skin | Mat::Flesh) => Paint::Flesh,
+                    Some(Mat::Organ) => floor.map_or(Paint::Organ, |d| organ(layout, part, g, cell(d))),
+                    None => Paint::Organ,
+                };
+                let mut mid = g.centre(cell(0), layout.vs);
+                mid[axis] = g.edge(axis, if up { g.n[axis] } else { 0 }, layout.vs);
+                let Some(off) = surface(mid, way) else { continue };
+                // In tenths of a texel, so that cells alike are one rectangle.
+                mask[i + j * ns] = Some((paint, floor.is_none_or(|d| d > 2), (off * 10.0).round() as i32));
+            }
+            let plane_at = if up { g.n[axis] } else { 0 };
+            merge(&mut mask, most, ns, nt, |lo, hi, (paint, deep, off)| {
+                let mut q = quad(layout, g, None, axis, up, plane_at, lo, hi, paint, deep, None);
+                let off = f64::from(off) * 0.1 + 0.15;
+                for c in &mut q.corners {
+                    c[axis] += if up { off } else { -off };
+                }
+                out.push(q);
+            });
+        }
+    }
+}
+
 /// Covers the mask's cells with rectangles of one look, at most `most` long.
 pub(crate) fn merge<K: Copy + PartialEq>(
     mask: &mut [Option<K>],
