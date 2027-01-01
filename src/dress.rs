@@ -922,7 +922,7 @@ pub mod json {
     impl Value {
         pub fn get(&self, key: &str) -> Option<&Value> {
             match self {
-                Self::Map(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                Self::Map(m) => m.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
                 _ => None,
             }
         }
@@ -931,8 +931,21 @@ pub mod json {
         let mut rest = text;
         value(&mut rest, 0)
     }
+    /// Skips blanks and remarks, which packs leave in their files and the game doesn't mind.
+    fn skip(s: &mut &str) {
+        loop {
+            *s = s.trim_start();
+            if s.starts_with('#') || s.starts_with("//") {
+                *s = s.find('\n').map_or("", |i| &s[i..]);
+            } else if s.starts_with("/*") {
+                *s = s.find("*/").map_or("", |i| &s[i + 2..]);
+            } else {
+                return;
+            }
+        }
+    }
     fn eat(s: &mut &str, c: char) -> bool {
-        *s = s.trim_start();
+        skip(s);
         let rest = s.strip_prefix(c);
         *s = rest.unwrap_or(s);
         rest.is_some()
@@ -947,9 +960,9 @@ pub mod json {
                 let Value::Text(key) = value(s, depth + 1)? else {
                     return None;
                 };
-                eat(s, ':').then_some(())?;
+                (eat(s, ':') || eat(s, '=')).then_some(())?;
                 map.push((key, value(s, depth + 1)?));
-                eat(s, ',');
+                let _ = eat(s, ',') || eat(s, ';');
             }
             return Some(Value::Map(map));
         }
@@ -957,16 +970,17 @@ pub mod json {
             let mut list = Vec::new();
             while !eat(s, ']') {
                 list.push(value(s, depth + 1)?);
-                eat(s, ',');
+                let _ = eat(s, ',') || eat(s, ';');
             }
             return Some(Value::List(list));
         }
-        if eat(s, '"') {
+        let quote = if eat(s, '"') { Some('"') } else { eat(s, '\'').then_some('\'') };
+        if let Some(quote) = quote {
             let mut out = String::new();
             let mut chars = s.char_indices();
             while let Some((i, c)) = chars.next() {
                 match c {
-                    '"' => {
+                    c if c == quote => {
                         *s = &s[i + 1..];
                         return Some(Value::Text(out));
                     }
@@ -977,14 +991,15 @@ pub mod json {
             }
             return None;
         }
-        let end = s.find([',', '}', ']']).unwrap_or(s.len());
-        let (word, rest) = s.split_at(end);
+        let ends = |c: char| c.is_whitespace() || ",:;={}[]\"'#/".contains(c);
+        let (word, rest) = s.split_at(s.find(ends).unwrap_or(s.len()));
         *s = rest;
-        match word.trim() {
+        match word {
+            "" => None,
             "null" => Some(Value::Null),
             "true" => Some(Value::Bool(true)),
             "false" => Some(Value::Bool(false)),
-            n => n.parse().ok().map(Value::Number),
+            n => Some(n.parse().map_or_else(|_| Value::Text(n.to_owned()), Value::Number)),
         }
     }
 }

@@ -44,6 +44,8 @@ Set the same preset in the rules file and the settings page. In each cell, check
 ## 4. Bodies
 
 - [ ] The body appears where the creature stood, facing the same way, with no second body beside it.
+- [ ] On medium a body lies for five minutes before it sinks, and with `chunk_seconds = "forever"` until 48 newer ones lie about.
+- [ ] With Fresh Animations: shoot an arm off an iron golem. Its vines go with it, and the rest stands as before.
 - [ ] It falls the way it was struck, settles in about 3 seconds, and doesn't shake or sink into the ground.
 - [ ] Killed with an arrow to the chest, a zombie, a player, a cow and a chicken stagger, fall and writhe, then lie still.
       None flies off, spins or shakes. Shot in the head, each drops at once. An iron golem always does.

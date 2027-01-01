@@ -31,6 +31,9 @@ impl Preset {
     }
 }
 
+/// Seconds that never pass: a body lies until it has to make room for a new one.
+pub const FOREVER: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ragdolls {
     Off,
@@ -65,6 +68,7 @@ pub struct Server {
     pub impulse: f64,
     /// How long a body whose brain is whole goes on moving of itself, in seconds. 0 is limp.
     pub struggle: f64,
+    /// [`FOREVER`] for bodies that only make room for new ones.
     pub chunk_seconds: u32,
     pub max_bodies: usize,
     pub voxel_size: u8,
@@ -102,8 +106,8 @@ impl Server {
             },
             impulse: preset.pick([0.0, 0.8, 1.0, 1.2, 1.7]),
             struggle: preset.pick([0.0, 4.0, 6.0, 8.0, 11.0]),
-            chunk_seconds: preset.pick([0, 15, 30, 60, 120]),
-            max_bodies: preset.pick([0, 12, 32, 64, 128]),
+            chunk_seconds: preset.pick([0, 120, 300, 600, 1200]),
+            max_bodies: preset.pick([0, 16, 48, 96, 160]),
             voxel_size: 1,
             double_detail: false,
             voxels_per_tick: preset.pick([0, 1500, 4000, 8000, 16_000]),
@@ -223,7 +227,8 @@ impl Server {
             }
             "impulse" => self.impulse = number(value, 0.0, 10.0)?,
             "struggle_seconds" => self.struggle = number(value, 0.0, 60.0)?,
-            "chunk_seconds" => self.chunk_seconds = number(value, 0.0, 3600.0)? as u32,
+            "chunk_seconds" if value == "forever" => self.chunk_seconds = FOREVER,
+            "chunk_seconds" => self.chunk_seconds = number(value, 0.0, 86_400.0)? as u32,
             "max_bodies" => self.max_bodies = number(value, 0.0, 512.0)? as usize,
             "voxel_size" => {
                 self.voxel_size = match value {
@@ -433,7 +438,7 @@ impl Client {
             ragdolls: over("body.ragdolls", preset != Preset::Off),
             max_bodies: count(
                 "performance.max_bodies",
-                preset.pick([0.0, 8.0, 20.0, 40.0, 96.0]),
+                preset.pick([0.0, 12.0, 32.0, 64.0, 128.0]),
             ) as usize,
             distance: count(
                 "performance.distance",
@@ -532,7 +537,9 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(rules.preset, Preset::Extreme);
         assert!(!rules.dismember);
-        assert_eq!((rules.max_bodies, rules.chunk_seconds), (7, 120));
+        assert_eq!((rules.max_bodies, rules.chunk_seconds), (7, 1200));
+        assert_eq!(Server::parse("chunk_seconds = \"forever\"").0.chunk_seconds, FOREVER);
+        assert!(Server::preset(Preset::Medium).chunk_seconds >= 300);
         assert_eq!(rules.hits.damage_types[0].wound.class, Class::Ballistic);
         assert_eq!(rules.hits.weapons[0].id, "a:saw");
     }
@@ -598,7 +605,7 @@ mod tests {
         assert_eq!(looks.preset, Preset::Medium);
         assert_eq!(
             (looks.max_bodies, looks.pools, looks.blood),
-            (20, true, None)
+            (32, true, None)
         );
         assert_eq!(looks.color(Tissue::Flesh), NATURAL);
         assert_ne!(looks.color(Tissue::Plant), NATURAL);

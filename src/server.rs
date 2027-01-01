@@ -4,7 +4,7 @@
 //! only note what happened, and the end of the same tick does the work.
 use crate::carve::{self, Fragment, Hit, Limits, Outcome};
 use crate::coat::coat;
-use crate::config::{Preset, Ragdolls, Server as Config};
+use crate::config::{FOREVER, Preset, Ragdolls, Server as Config};
 use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
 use crate::dress::{Worn, worn};
@@ -856,7 +856,9 @@ impl World {
             // Not one out of somebody's hands, while there is another.
             // Nor one that is still alive.
             let free = |l: &Lying| l.held.is_none() && l.living.is_none();
-            let old = self.lying.iter().position(free);
+            // Bits that lie about before bodies.
+            let bit = |l: &Lying| free(l) && l.remains.victim == 0 && l.phase != Phase::Moving;
+            let old = self.lying.iter().position(bit).or_else(|| self.lying.iter().position(free));
             let old = self.lying.remove(old.unwrap_or(0));
             old.let_up(host);
             old.entity.discard(host);
@@ -1191,7 +1193,7 @@ impl World {
                         l.tell(host);
                     }
                 }
-                Phase::Settled if l.age >= config.chunk_seconds.saturating_mul(20) => {
+                Phase::Settled if config.chunk_seconds != FOREVER && l.age >= config.chunk_seconds.saturating_mul(20) => {
                     (l.phase, l.age) = (Phase::Sinking, 0);
                     l.tell(host);
                 }
@@ -1781,7 +1783,7 @@ mod tests {
     #[test]
     fn a_config_is_taken_and_its_mistakes_named() {
         let server = Server::default();
-        assert_eq!(server.config().max_bodies, 32);
+        assert_eq!(server.config().max_bodies, 48);
         assert_eq!(server.set_config("max_bodies = 5\nwhat = 1").len(), 1);
         assert_eq!(server.config().max_bodies, 5);
     }

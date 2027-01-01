@@ -112,8 +112,8 @@ keeps the preset's value and is named in the console.
 | `impulse` | 0 | 0.8 | **1** | 1.2 | 1.7 | How hard blows throw bodies |
 | `struggle_seconds` | 0 | 4 | **6** | 8 | 11 | About how long the dying go on moving; 0 is limp |
 | `bursting` | no | no | **yes** | yes | yes | Very long falls burst, heavy blows crush |
-| `chunk_seconds` | 0 | 15 | **30** | 60 | 120 | Before bodies and chunks sink |
-| `max_bodies` | 0 | 12 | **32** | 64 | 128 | At once; a new one replaces the oldest |
+| `chunk_seconds` | 0 | 120 | **300** | 600 | 1200 | Before bodies and chunks sink; `"forever"`: never |
+| `max_bodies` | 0 | 16 | **48** | 96 | 160 | At once; a new one replaces the oldest bit, then the oldest body |
 | `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
 
 Not set by the preset: `double_detail` (`false`), `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
@@ -138,7 +138,7 @@ server's `double_detail` the rest. Wounds that are already there keep their size
 | Pools and stains | no | no | **yes** | yes | yes |
 | Wounds, ragdolls | no | yes | **yes** | yes | yes |
 | Dismemberment | no | no | **yes** | yes | yes |
-| Most bodies drawn | 0 | 8 | **20** | 40 | 96 |
+| Most bodies drawn | 0 | 12 | **32** | 64 | 128 |
 | Draw distance, blocks | 0 | 32 | **48** | 64 | 96 |
 
 Over the preset: blood colour (natural, red, green, blue, black, white, or your own), multipliers for amount and
@@ -186,6 +186,8 @@ formulas. Horizon draws them itself. This mod reads the same file, checks that t
 and matches each part of a body to the bone with a box of its shape. Then it asks the game where that bone is, every frame.
 
 - The console names each such creature once, and how many of its parts were found.
+- A model it can't read stays as the game draws it: it bleeds, but its wounds don't show.
+- What covers a limb, such as vines on a golem, goes with that limb, whichever bone the pack hung it on.
 - A part that isn't found has its wounds painted over the pack's model instead of cut into it.
 - A file that can't be read, or isn't the model the game draws, changes nothing: wounds are then drawn on the game's own shape.
 - Bodies on the ground wear the pack's texture, eyes, ears and hair, as they were when it died.

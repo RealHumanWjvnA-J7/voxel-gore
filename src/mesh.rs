@@ -80,6 +80,17 @@ impl BoxSkin {
         }
         Some(skin)
     }
+    /// With the sides it lacks from another.
+    pub fn filled(mut self, other: impl FnOnce() -> Option<Self>) -> Self {
+        if self.faces.iter().any(Option::is_none)
+            && let Some(other) = other()
+        {
+            for (own, other) in self.faces.iter_mut().zip(other.faces) {
+                *own = own.or(other);
+            }
+        }
+        self
+    }
 }
 
 /// A face's own two axes.
@@ -327,6 +338,8 @@ pub fn build(
                     let plane_at = if up { layer + 1 } else { layer };
                     merge(&mut mask, most, ns, nt, |lo, hi, (paint, hurt)| {
                         let face = fit.and_then(|b| b.faces[f]);
+                        // Without a place on the skin's sheet it would show all of that at once.
+                        let paint = if paint == Paint::Skin && face.is_none() && skin.is_some() { Paint::Flesh } else { paint };
                         out.push(quad(
                             layout, g, fit, axis, up, plane_at, lo, hi, paint, hurt, face,
                         ));

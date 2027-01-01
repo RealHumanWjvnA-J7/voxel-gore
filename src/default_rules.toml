@@ -36,9 +36,9 @@ impulse = "preset"
 # writhe, weaker and weaker. Only as long as their brain is whole and joined to the body; metal has none. 0 lets every
 # body drop limp. The host of a world can also switch it off in Options > Mods > Voxel Gore.
 struggle_seconds = "preset"
-# How long bodies and chunks lie before they sink away.
+# How many seconds bodies and chunks lie before they sink away: up to 86400, or "forever". On medium it is 300.
 chunk_seconds = "preset"
-# The most bodies and chunks at once. A new one takes the oldest one's place.
+# The most bodies and chunks at once. A new one takes the place of the oldest bit, or else of the oldest body.
 max_bodies = "preset"
 
 # The edge of a voxel in texels: 1 (fine) or 2 (coarse: cheaper, but limbs have no visible bone).

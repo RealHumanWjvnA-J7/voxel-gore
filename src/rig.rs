@@ -109,6 +109,14 @@ const PACKED: &str = "cem#";
 const SAME: f64 = 0.02;
 
 impl Bone {
+    #[cfg(test)]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// Whether it is a pack's, and not one of the game's that a pack hangs its own on.
+    pub fn is_packed(&self) -> bool {
+        self.name.starts_with(PACKED)
+    }
     pub fn cubes(&self) -> &[Cube] {
         &self.boxes
     }
@@ -265,7 +273,7 @@ impl Model {
         }
     }
     /// The bone itself and all it hangs on, upwards.
-    fn up(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+    pub fn up(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(Some(i), |i| self.bones[*i].parent)
     }
     pub fn texture_of(&self, i: usize) -> Option<&str> {
@@ -368,7 +376,13 @@ impl Model {
                 } else {
                     slot.missing.push(n);
                 }
-                own.push(found.and_then(|k| BoxSkin::of(&boxes[k], |v| slot.to.unapply(v))));
+                let plain = || plain.and_then(|p| p.of(pi).into_iter().nth(n).flatten());
+                let skin = found.and_then(|k| BoxSkin::of(&boxes[k], |v| slot.to.unapply(v)));
+                // Sides a pack leaves out, and boxes, look as the game has them.
+                own.push(match skin {
+                    Some(s) => Some(s.filled(plain)),
+                    None => plain(),
+                });
             }
             skins.push(own);
         }
@@ -469,6 +483,22 @@ impl Model {
 
     fn extras(&self, defs: &[PartDef], slots: &[Option<Slot>], whose: &HashMap<(usize, usize), usize>, now: &[Placed]) -> Vec<Extra> {
         let mut out = Vec::new();
+        // Where the parts that rest as the game's do are, for what hangs on another bone than the one it
+        // is at: a pack may hang the vines of a whole golem on its trunk.
+        let known: Vec<Option<Placed>> = slots
+            .iter()
+            .zip(defs)
+            .map(|(s, def)| {
+                let s = s.as_ref()?;
+                let at = self.place(s.bone, now).then(&Placed::rigid(s.to));
+                (len(sub(at.pose.p, def.rest().p)) < 1.5).then_some(at)
+            })
+            .collect();
+        let off = |pi: usize, at: V3| {
+            let b = &defs[pi].boxes[0];
+            let far = |a: usize| (f64::from(b.min[a]) - at[a]).max(at[a] - f64::from(b.min[a]) - f64::from(b.size[a])).max(0.0);
+            len([far(0), far(1), far(2)])
+        };
         for (bi, bone) in self.bones.iter().enumerate() {
             let on = self.up(bi).find_map(|b| slots.iter().position(|s| s.as_ref().is_some_and(|s| s.bone == b)));
             for (k, cube) in bone.boxes.iter().enumerate().filter(|b| !b.1.sides.is_empty()) {
@@ -481,6 +511,24 @@ impl Model {
                     let coat = (0..3).all(|a| max[a] - min[a] >= f64::from(size[a]) * 0.7);
                     Some((pi, mul(add(min, max), 0.5), coat))
                 });
+                let here = self.place(bi, now);
+                let (min, max) = cube.span(|v| here.apply(v));
+                let middle = mul(add(min, max), 0.5);
+                let nearest = || {
+                    let all = known.iter().enumerate().filter_map(|(pi, at)| {
+                        let at = at.as_ref()?.pose.unapply(middle);
+                        Some((off(pi, at), pi, at))
+                    });
+                    all.min_by(|a, b| a.0.total_cmp(&b.0))
+                };
+                let on = match on {
+                    Some((pi, at, false)) if known[pi].is_some() && off(pi, at) > 2.0 => {
+                        let near = nearest().filter(|n| n.0 + 1.0 < off(pi, at));
+                        near.map_or(on, |(_, pi, at)| Some((pi, at, false)))
+                    }
+                    None => nearest().filter(|n| n.0 < 3.0).map(|(_, pi, at)| (pi, at, false)),
+                    on => on,
+                };
                 out.push(Extra {
                     bone: bi,
                     sides: cube.sides.clone(),

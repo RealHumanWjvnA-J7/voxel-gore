@@ -224,3 +224,64 @@ fn files_name_other_files_and_textures() {
         let _ = plain.packed("minecraft:pig", "emf/cem", bad, &mut |_| None);
     }
 }
+/// A golem whose vines all hang on its trunk, with a texture of their own, and one on no part at all.
+pub const OVERGROWN: &str = r#"{ "textureSize": [128, 128], "models": [
+  # Packs leave remarks in their files,
+  {"part": "head", "id": "head", "translate": [0, 0, 0],
+   "boxes": [{"coordinates": [-4, -12, -5.5, 8, 10, 8], "textureOffset": [0, 0]}]},
+  {"part": "right_arm", "id": "right_arm", "translate": [0, 0, 0],
+   "boxes": [{"coordinates": [-13, -2.5, -3, 4, 30, 6], "textureOffset": [60, 21]}]},
+  {"part": "left_arm", "id": "left_arm", "translate": [0, 0, 0],
+   "boxes": [{"coordinates": [9, -2.5, -3, 4, 30, 6], "textureOffset": [60, 58]}],
+   /* and write numbers as words; */ "scale": '1'},
+  {"part": "right_leg", "id": "right_leg", "translate": [0, 0, 0],
+   "boxes": [{"coordinates": [-3.5, -3, -3, 6, 16, 5], "textureOffset": [37, 0]}]},
+  {"part": "left_leg", "id": "left_leg", "translate": [0, 0, 0], "submodels": [
+    {"id": "far_vine", "translate": [-16, -12, 0], "texture": "vines.png",
+     "boxes": [{"coordinates": [-2.2, -2, -2, 0, 8, 4], "uvWest": [0, 0, 4, 8]}]}],
+   "boxes": [{"coordinates": [-3.5, -3, -3, 6, 16, 5], "textureOffset": [60, 0]}]},
+  {"part": "body", "id": "body", "translate": [0, 0, 0],
+   "boxes": [{"coordinates": [-9, -2, -6, 18, 12, 11], "textureOffset": [0, 40]}], "submodels": [
+    {"id": "head_vine", "translate": [0, -8, -2], "texture": "vines.png",
+     "boxes": [{"coordinates": [-3, -3, -6, 6, 6, 0], "uvNorth": [0, 0, 6, 6]}]},
+    {"id": "arm_vine", "translate": [11, 20, 0], "texture": "vines.png",
+     "boxes": [{"coordinates": [-2, -3, -3.2, 4, 6, 0], "uvNorth": [0, 0, 4, 6]}]},
+    {"id": "trunk_vine", "translate": [0, 4, 0], "texture": "vines.png",
+     "boxes": [{"coordinates": [-2, -3, -6.2, 4, 6, 0], "uvNorth": [0, 0, 4, 6]}]}]}
+]}"#;
+#[test]
+fn vines_belong_to_what_they_grow_on() {
+    let body = species("minecraft:iron_golem").body;
+    let tree = tree(body, false);
+    let m = Model::vanilla(&tree).packed("minecraft:iron_golem", "optifine/cem", OVERGROWN, &mut |_| None).unwrap();
+    let fit = m.fit(body.parts, skin_of(&tree, body).as_ref());
+    assert!(fit.slots.iter().all(Option::is_some));
+    let on = |id: &str| {
+        let e = fit.extras.iter().find(|e| m.bones[e.bone].id == id).unwrap();
+        body.parts[e.on.unwrap().0].name
+    };
+    assert_eq!([on("head_vine"), on("arm_vine"), on("trunk_vine"), on("far_vine")], ["head", "left_arm", "body", "right_arm"]);
+}
+#[test]
+fn what_a_pack_leaves_out_looks_as_the_game_has_it() {
+    let body = species("minecraft:zombie").body;
+    let tree = tree(body, false);
+    let plain = skin_of(&tree, body).unwrap();
+    // A head of which the pack paints the face alone.
+    let text = r#"{"textureSize": [64, 64], "models": [{"part": "head", "id": "head",
+        "boxes": [{"coordinates": [-4, -8, -4, 8, 8, 8], "uvNorth": [8, 8, 16, 16]}]}]}"#;
+    let m = Model::vanilla(&tree).packed("minecraft:zombie", "emf/cem", text, &mut |_| None).unwrap();
+    let head = body.parts.iter().position(|p| p.name == "head").unwrap();
+    let faces = |skin: Option<&Skin>| {
+        let l = crate::voxel::Layout::of(species_index("minecraft:zombie").unwrap(), 1);
+        let n = l.parts[head].len();
+        let mut out = Vec::new();
+        crate::mesh::build(l, head, &crate::voxel::Bits::full(n), &crate::voxel::Bits::new(n), skin, &mut out);
+        out.iter().filter(|q| q.paint == crate::mesh::Paint::Skin).count()
+    };
+    let whole = faces(Some(&plain));
+    assert!(whole >= 6);
+    assert_eq!(faces(Some(&m.fit(body.parts, Some(&plain)).skin)), whole);
+    // With nothing to take its place a side is flesh, and never the whole sheet at once.
+    assert!(faces(Some(&m.fit(body.parts, None).skin)) < whole);
+}

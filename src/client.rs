@@ -1379,8 +1379,9 @@ impl Scene {
     /// Whether the model a body's wounds were made for is the one it is drawn with.
     fn fits(&self, id: u32, w: &Wounds) -> bool {
         match self.live.get(&id) {
-            Some(l) => (l.rig, l.strange) == (w.rig, w.strange),
-            None => w.rig == 0 && self.rigs.get(&w.species).is_none_or(|r| r.len() < 2),
+            // On bones it can't read nothing is drawn or hidden: their joints are anywhere.
+            Some(l) => !l.strange && !w.strange && l.rig == w.rig,
+            None => w.rig == 0 && !w.strange && self.rigs.get(&w.species).is_none_or(|r| r.len() < 2),
         }
     }
     /// Whether the X-ray is on a creature.
@@ -1513,8 +1514,12 @@ impl Scene {
         {
             (texture, slim) = (skin.skin.clone(), skin.slim);
         }
+        let layer = main_layer(species, slim);
+        if !self.skins.contains_key(&(species, slim, baby)) && host.bake_layer(layer).is_none() {
+            // Not there yet: it is asked for again.
+            return (texture, None, layer);
+        }
         let skin = self.skins.entry((species, slim, baby)).or_insert_with(|| {
-            let layer = main_layer(species, slim);
             if baby || s.loose {
                 let own = baby.then(|| layer.replace("#main", "_baby#main"));
                 let tree = own
@@ -1903,6 +1908,9 @@ impl Scene {
         if matches!(SPECIES[species].tissue, Tissue::Magma | Tissue::Sulfur) {
             // Its shell is made of slices that no cube's skin fits.
             skin = None;
+        } else if skin.is_none() {
+            // Another shape than expected still has a skin, which is stretched over this one.
+            skin = host.bake_layer(main).map(|t| Arc::new(skin_near(&t, SPECIES[species].body)));
         }
         let now = self.now;
         let (which, hat) = self.hat_of(id, baby);
@@ -2614,6 +2622,22 @@ fn hang_on(w: &mut Wounds, model: &crate::rig::Model, fit: &crate::rig::Fit) {
         .filter_map(|i| Some(fit.slots[i].as_ref()?.bone))
         .collect();
     w.hides = bones.iter().map(|b| model.bones[*b].name.clone()).collect();
+    // What hangs elsewhere in the model but covers a part, as vines on an arm do, goes with that part.
+    let goes = |e: &crate::rig::Extra| {
+        e.is.is_none() && e.on.is_some_and(|(part, at)| drawn_anew(w, part) && !there(layout, part, at, kept(&w.state.parts[part].gone)))
+    };
+    let stays: Vec<&crate::rig::Extra> = fit.extras.iter().filter(|e| !goes(e)).collect();
+    let mut off: Vec<usize> = Vec::new();
+    for e in fit.extras.iter().filter(|e| !model.under(e.bone, &bones) && goes(e)) {
+        let free = |b: &usize| !stays.iter().any(|s| model.under(s.bone, &[*b])) && !bones.iter().any(|s| model.under(*s, &[*b]));
+        // As high up as nothing else is lost by it.
+        if let Some(b) = model.up(e.bone).take_while(|b| model.bones[*b].is_packed() && free(b)).last()
+            && !off.contains(&b)
+        {
+            off.push(b);
+        }
+    }
+    w.hides.extend(off.iter().map(|b| model.bones[*b].name.clone()));
     for e in fit.extras.iter().filter(|e| model.under(e.bone, &bones)) {
         if e.is.is_some_and(|i| drawn_anew(w, i)) {
             continue;
@@ -3191,6 +3215,51 @@ mod tests {
         assert!(w.hides[0].starts_with("cem#"));
         let eyes = w.extras.iter().filter(|e| e.1.polygons.len() == 1).count();
         assert_eq!(eyes, 0);
+    }
+    #[test]
+    fn a_golem_that_lost_an_arm_loses_the_vines_on_it() {
+        let i = species_index("minecraft:iron_golem").unwrap();
+        let body = SPECIES[i].body;
+        let tree = crate::mesh::tests::tree(body, false);
+        let own = crate::rig::Model::vanilla(&tree);
+        let m = own.packed("minecraft:iron_golem", "optifine/cem", crate::rig::tests::OVERGROWN, &mut |_| None).unwrap();
+        let fit = m.fit(body.parts, skin_of(&tree, body).as_ref());
+        let rig = Rig { model: m, fit: Some(fit), near: Vec::new() };
+        let l = Layout::of(i, 1);
+        let lost = |name: &str| {
+            let part = body.parts.iter().position(|p| p.name == name).unwrap();
+            let mut state = BodyState::whole(l);
+            (0..l.parts[part].len()).for_each(|v| state.parts[part].gone.set(v, true));
+            wounds(l, &state, i, "x".into(), &rig.fit.as_ref().unwrap().skin, false, Some(&rig))
+        };
+        let hides = |w: &Wounds| -> Vec<String> {
+            let id = |n: &String| rig.model.bones.iter().find(|b| b.name == *n).unwrap().id().to_owned();
+            w.hides.iter().map(id).collect()
+        };
+        // The vine on the trunk's bone goes as well, and the trunk stays the game's.
+        let w = lost("left_arm");
+        assert_eq!((hides(&w), w.extras.len()), (vec!["left_arm".to_owned(), "arm_vine".to_owned()], 0));
+        let w = lost("right_arm");
+        assert_eq!(hides(&w), ["right_arm", "far_vine"]);
+        // Without its trunk the head keeps its vine, and the arm its own.
+        let w = lost("body");
+        assert_eq!((hides(&w), w.extras.len()), (vec!["body".to_owned()], 2));
+    }
+    #[test]
+    fn a_creature_may_change_its_model() {
+        let (client, rigs, _) = packed(|c| c[1] == 0);
+        let drawn = |client: &Client| {
+            let s = client.scene();
+            (s.live[&4].rig, s.fits(4, &s.wounds[&4]))
+        };
+        pose(&client, &rigs[1], 0.0);
+        assert_eq!(drawn(&client), (1, true));
+        // Now the game draws its own: none of the pack's bones may be hidden, or it would draw nothing.
+        pose(&client, &rigs[0], 0.0);
+        assert_eq!(drawn(&client), (0, false));
+        assert_eq!(client.scene().dirty, [Holder::Entity(4)]);
+        pose(&client, &rigs[1], 0.0);
+        assert_eq!(drawn(&client), (1, true));
     }
     #[test]
     fn a_model_that_is_not_the_one_read_is_left_to_the_game() {

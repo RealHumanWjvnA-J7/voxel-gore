@@ -85,9 +85,9 @@ impl Scene {
         let rests = || (0..model.len()).filter_map(|i| Some((model.name(i)?, model.initial_pose(i)?)));
         let old = self.live.get(&id).filter(|l| l.species == species);
         let (rig, strange) = match old {
-            // One creature keeps its model, until the packs change.
-            Some(l) => (l.rig, l.strange),
-            None => match rigs.iter().position(|r| r.model.is(&mut rests())) {
+            // A pack may give one creature another model as its state changes.
+            Some(l) if !l.strange && rigs.get(l.rig).is_some_and(|r| r.model.is(&mut rests())) => (l.rig, false),
+            _ => match rigs.iter().position(|r| r.model.is(&mut rests())) {
                 Some(rig) => (rig, false),
                 None => {
                     if self.told.insert(species) {
@@ -98,7 +98,7 @@ impl Scene {
                 }
             },
         };
-        let new = old.is_none();
+        let new = old.is_none_or(|l| (l.rig, l.strange) != (rig, strange));
         let live = self.live.entry(id).or_insert_with(|| Live { species, rig, strange, now: Vec::new() });
         (live.species, live.rig, live.strange) = (species, rig, strange);
         rigs[rig].model.take(&mut model.iter(), &mut live.now);
@@ -125,6 +125,9 @@ impl Scene {
             let by_hand = |def| posed.and_then(|p| posed_part(p, def)).unwrap_or_else(|| gait(body.gait, def, e));
             return body.parts.iter().map(|d| Some(Placed::rigid(by_hand(d)))).collect();
         };
+        if live.strange {
+            return vec![None; body.parts.len()];
+        }
         let part = |(i, def): (usize, &crate::model::PartDef)| {
             let slot = match rig.near.get(i) {
                 Some(near) => Some(near.as_ref()?),
