@@ -80,6 +80,16 @@ Set the same preset in the rules file and the settings page. In each cell, check
 - [ ] Fall from 25 blocks (an ordinary body) and from 60 (it bursts). Drop an anvil on a villager: its head is crushed.
 - [ ] Hits into flesh and bone are heard, punches are not. Nothing ticks or repeats. At 0 all is silent.
 
+- [ ] Cut a zombie with a sword from close by: it, you (F5) and anyone beside it get spots, more on the side of the wound. The
+      sword turns red, before the eye and in F5, held and swung as before. Step into water: it goes in seconds.
+- [ ] A bloody zombie that dies stays bloody on the ground. One in armour has the spots on the armour.
+- [ ] B: skins go clear and insides show on a zombie, a cow, a player and a body, and not through a wall. K goes through bones,
+      organs and both. B again: all is as before. Villagers and sheep show their insides alone.
+- [ ] With Fresh Animations on: the console has a line for each wounded kind with the parts found. Hit a zombie, a cow, a pig, a
+      creeper, a villager and a spider in the head and in a limb, standing and walking. The hole is where you hit and moves
+      with the animation, eyes stay unless they are hit, no part is there twice or missing, and nothing flickers. Cut an arm
+      off. Kill each: the body looks like the living one. Switch the pack off and on in mid-game.
+
 - [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and
       wide as before. Turn it on and off in mid-game. Note the frame rate with ten bodies about.
 

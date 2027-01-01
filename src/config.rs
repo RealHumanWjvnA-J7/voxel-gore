@@ -312,6 +312,8 @@ pub struct Client {
     pub arteries: bool,
     /// Feet and dragged bodies carry it along.
     pub prints: bool,
+    /// Blood sticks to bodies, clothes and blades.
+    pub soiled: bool,
     /// How loud wounds are, 0 to 2.
     pub sounds: f32,
     pub wounds: bool,
@@ -415,6 +417,7 @@ impl Client {
             wash: on("blood.wash"),
             arteries: on("blood.arteries"),
             prints: on("blood.prints"),
+            soiled: on("body.soiled"),
             sounds: number("body.sounds") as f32,
             double,
             wounds: over("body.wounds", preset != Preset::Off),
@@ -480,6 +483,7 @@ pub fn settings() -> Vec<mod_api::BuiltSettingSpec> {
         b.choice("dismemberment", over(), 0);
         b.choice("ragdolls", over(), 0);
         b.toggle("struggle", true);
+        b.toggle("soiled", true);
         b.range("sounds", 0.0, 2.0, 0.1, 1.0);
     });
     b.group("who", |b| {

@@ -19,7 +19,9 @@ mod mesh;
 mod model;
 mod nerve;
 mod ragdoll;
+mod rig;
 mod server;
+mod soil;
 mod stain;
 mod state;
 mod tread;
@@ -32,6 +34,8 @@ use std::sync::{Arc, OnceLock};
 
 const ID: &str = "voxel_gore";
 const CARRY_KEY: &str = "carry";
+const XRAY_KEY: &str = "xray";
+const XRAY_NEXT_KEY: &str = "xray_next";
 
 #[derive(Default)]
 struct Mod {
@@ -41,6 +45,8 @@ struct Mod {
     carry: OnceLock<ToServer<Carry>>,
     /// The key is held since the last tick.
     held: AtomicBool,
+    /// So are the X-ray's two.
+    sights: [AtomicBool; 2],
 }
 
 impl Mod {
@@ -141,6 +147,13 @@ impl Hooks for Mod {
                 .label("voxel_gore.key.carry")
                 .context(KeyConflictContext::InGame),
         );
+        for (key, default, label) in [(XRAY_KEY, "key.keyboard.b", "xray"), (XRAY_NEXT_KEY, "key.keyboard.k", "xray_next")] {
+            r.register_key_mapping(
+                KeyRegistration::new(key, default)
+                    .label(&format!("voxel_gore.key.{label}"))
+                    .context(KeyConflictContext::InGame),
+            );
+        }
         r.declare_service(&server::ROUNDS);
         let server = self.server.clone();
         r.provide_service(&server::ROUNDS, move || {
@@ -233,6 +246,17 @@ impl Hooks for Mod {
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         self.client.tick(host);
         self.carry_key(host);
+        for (key, next) in [(XRAY_KEY, false), (XRAY_NEXT_KEY, true)] {
+            let mut pressed = false;
+            while host.consume_click(ID, key) {
+                pressed = true;
+            }
+            let at = usize::from(next);
+            let was = self.sights[at].swap(host.is_down(ID, key), Ordering::Relaxed);
+            if pressed && !was {
+                self.client.xray(next);
+            }
+        }
     }
     /// A body on the ground is no target the game knows: a blow at one is this mod's own.
     fn interaction_key_mapping_triggered(
@@ -325,14 +349,39 @@ impl Hooks for Mod {
             }
         }
     }
-    fn render_living_pre(&self, _: &dyn ClientHost, event: &mut RenderLivingPreEvent<'_>) -> Flow {
-        if self.client.before(event.entity, event.hidden) {
+    fn render_living_pre(&self, host: &dyn ClientHost, event: &mut RenderLivingPreEvent<'_>) -> Flow {
+        if self.client.before(host, event.entity, event.hidden, event.draw) {
             return Flow::Cancel;
         }
         Flow::Continue
     }
-    fn render_worn_equipment(&self, _: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>) {
-        self.client.worn(event.entity, event.equipment);
+    fn render_worn_equipment(&self, host: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>) {
+        self.client.worn(host, event.entity, event.equipment);
+    }
+    fn render_living_tint(&self, host: &dyn ClientHost, event: &mut RenderLivingTintEvent<'_>) {
+        if let Some(tint) = self.client.shell(host, event.entity) {
+            event.tint = tint;
+        }
+    }
+    /// After a resource pack's own animation: this is how it will be drawn.
+    #[listener(priority = i32::MIN)]
+    fn living_model_posed(&self, _: &dyn LoopContext, event: &mut LivingModelPosedEvent<'_>) {
+        let dying = event.entity.living.as_ref().is_some_and(|l| l.death_time > 0.0);
+        self.client.posed(event.entity.id, dying, event.layer, event.model);
+    }
+    fn render_arm(&self, _: &dyn ClientHost, event: &mut RenderArmEvent<'_>) -> Flow {
+        if !event.cancelled {
+            self.client.arm(event.player_entity_id as u32, event.left, event.draw);
+        }
+        Flow::Continue
+    }
+    /// Last, so that a mod that draws the hand itself goes first.
+    #[listener(priority = i32::MIN)]
+    fn render_hand(&self, host: &dyn ClientHost, event: &mut RenderHandEvent<'_, '_>) -> Flow {
+        if !event.cancelled && self.client.hand(host, event.render, event.draw) {
+            return Flow::Cancel;
+        }
+        Flow::Continue
     }
     fn register_entity_renderers(
         &self,

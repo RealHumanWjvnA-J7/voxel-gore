@@ -46,6 +46,15 @@ player who carries one draws a point of it to their hand. The server decides bot
 - `bake_layer` gives the baked model, so textures come from the model the client really uses.
 - The server isn't told whether a skin uses slim arms.
 
+- `living_model_posed` tells every part's name, pose and rest pose after the game's and a resource pack's animation. It tells no
+  shapes, and `bake_layer` gives the game's own model even when a pack replaces it, so a pack's `.jem` has to be read here.
+  Its bones are named `cem#0`, `cem#1`... in the file's order, each before those on it. `hide_named` takes those names too, and
+  refuses the whole creature's drawing for a name its model lacks.
+- `render_living_tint` below full alpha draws a clear body that still writes depth, so what is to be seen inside it has to be
+  drawn before it, in `render_living_pre`, which comes before the posing.
+- No layer of the game's own that a villager or a sheep wears can be hidden or tinted.
+- The thing in the first-person hand can't be tinted. `render_hand` can leave it out, and `item_tinted` draws it again.
+
 ## Blood and bits
 
 - A view takes 4096 world quads from all mods together. 0.4.0 drew each patch of one colour as a quad of its own, so a big

@@ -472,6 +472,12 @@ fn model(faces: &[Face], ends: &Ends) -> Option<ModelPart> {
     (!quads.is_empty()).then(|| ModelPart::new(quads, Vec::new(), PartPose::ZERO))
 }
 
+/// Some faces in a part's frame, cut off where the part ends.
+pub fn trimmed(sides: impl Iterator<Item = ([V3; 4], [[f32; 2]; 4])>, ends: &Ends) -> Option<ModelPart> {
+    let faces: Vec<Face> = sides.map(|(at, uv)| Face { at, uv }).collect();
+    model(&faces, ends)
+}
+
 impl Outfit {
     /// Draws it under the pose of its part's own frame, in blocks. `tint` goes over the clothes.
     pub fn draw(&self, def: &PartDef, seed: i32, tint: u32, draw: &mut dyn BlockEntityDrawContext) {
@@ -577,7 +583,7 @@ impl Wardrobe {
     }
 
     /// Shares what was worn out among a body's pieces. `skin` gives the quads of a piece's own
-    /// skin, for what is only painted over it.
+    /// skin, for what is only painted over it. `own` is for the game's own model.
     #[allow(clippy::too_many_arguments)]
     pub fn dress(
         &mut self,
@@ -588,6 +594,7 @@ impl Wardrobe {
         worn: &[Worn],
         pieces: &[(usize, Ends)],
         skin: impl Fn(usize) -> Option<ModelPart>,
+        own: bool,
     ) -> Vec<Outfit> {
         let s = &SPECIES[species];
         let mut out: Vec<Outfit> = pieces.iter().map(|_| Outfit::default()).collect();
@@ -598,7 +605,8 @@ impl Wardrobe {
                 }
             }
         };
-        let extras = self.baked(host, species, main, Take::Extras);
+        // A resource pack's model has trimmings of its own.
+        let extras = if own { self.baked(host, species, main, Take::Extras) } else { None };
         if let Some(b) = &extras {
             share(b, texture, 0xFF_FFFF, false);
         }
@@ -712,8 +720,8 @@ fn layers_in(bytes: &[u8], asset: &str, kind: &str) -> Vec<Sheet> {
         .collect()
 }
 /// As much of JSON as an equipment file needs.
-mod json {
-    #[derive(Debug, PartialEq)]
+pub mod json {
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Value {
         Null,
         Bool(bool),
@@ -741,7 +749,7 @@ mod json {
         rest.is_some()
     }
     fn value(s: &mut &str, depth: u8) -> Option<Value> {
-        if depth > 32 {
+        if depth > 96 {
             return None;
         }
         if eat(s, '{') {

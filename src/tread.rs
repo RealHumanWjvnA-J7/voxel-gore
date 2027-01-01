@@ -39,32 +39,32 @@ impl Treads {
     pub fn forget(&mut self, now: u32) {
         self.0.retain(|_, f| now.wrapping_sub(f.seen) < FORGET);
     }
-    /// `id` stands at `at`, as wide as `wide`. Once it has gone a step it sets a foot down.
-    pub fn walk(&mut self, id: u32, at: V3, wide: f64, now: u32, blood: &mut Blood, ground: &dyn Ground) {
+    /// `id` stands at `at`, as wide as `wide`. Once it has gone a step it sets a foot down. Tells
+    /// what it stepped in: how deep, 0 to 1, and its colour.
+    pub fn walk(&mut self, id: u32, at: V3, wide: f64, now: u32, blood: &mut Blood, ground: &dyn Ground) -> Option<(f64, u32)> {
         let f = self.0.entry(id).or_insert(Feet { last: at, right: false, load: 0.0, color: 0, seen: now });
         f.seen = now;
         let way = [at[0] - f.last[0], 0.0, at[2] - f.last[2]];
         let far = len(way);
         if far < (0.35 + 0.45 * wide).min(1.2) {
-            return;
+            return None;
         }
         f.last = at;
         f.right = !f.right;
         if far > LEAP {
-            return;
+            return None;
         }
         let along = mul(way, 1.0 / far);
         let side = if f.right { 0.2 } else { -0.2 } * wide;
         let foot = add(at, [-along[2] * side, 0.0, along[0] * side]);
-        let Some((p, n)) = ground.meets(add(foot, [0.0, 0.2, 0.0]), sub(foot, [0.0, 0.1, 0.0])) else {
-            return;
-        };
+        let (p, n) = ground.meets(add(foot, [0.0, 0.2, 0.0]), sub(foot, [0.0, 0.1, 0.0]))?;
         if n[1] < 0.5 {
-            return;
+            return None;
         }
         let size = (wide / 0.6).clamp(0.5, 2.0);
         let reach = 2.0 * size / SIDE;
-        if let Some((volume, color)) = blood.films.soak(p, n, reach, FULL * size - f.load) {
+        let got = blood.films.soak(p, n, reach, FULL * size - f.load);
+        if let Some((volume, color)) = got {
             (f.load, f.color) = (f.load + volume, color);
         }
         if f.load > CLEAN {
@@ -72,6 +72,7 @@ impl Treads {
             f.load -= volume;
             blood.streak(p, n, along, 2.6 * size, volume, f.color, ground);
         }
+        got.map(|(volume, color)| ((volume / FULL).min(1.0), color))
     }
 }
 

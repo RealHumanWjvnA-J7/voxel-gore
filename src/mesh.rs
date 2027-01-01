@@ -4,6 +4,7 @@
 //! itself baked. What a wound opened shows what it is made of.
 use crate::math::{V3, add, cross, dot, sub};
 use crate::model::{BodyDef, Role, Tissue};
+use crate::rig::Cube;
 use crate::voxel::{Bits, Grid, Layout, Mat, halves};
 use mod_api::ModelPart;
 
@@ -38,9 +39,9 @@ struct Face {
     a: [f64; 2],
     b: [f64; 2],
 }
-/// A box as the game's own model has it.
+/// A box as the model has it that is really drawn.
 #[derive(Clone, Copy, Debug)]
-struct BoxSkin {
+pub struct BoxSkin {
     min: V3,
     max: V3,
     faces: [Option<Face>; 6],
@@ -48,6 +49,38 @@ struct BoxSkin {
 /// The textures of a species' boxes, by part and box.
 #[derive(Clone, Debug)]
 pub struct Skin(Vec<Vec<Option<BoxSkin>>>);
+impl Skin {
+    pub fn new(parts: Vec<Vec<Option<BoxSkin>>>) -> Self {
+        Self(parts)
+    }
+    /// The boxes of part `i`.
+    pub fn of(&self, i: usize) -> Vec<Option<BoxSkin>> {
+        self.0.get(i).cloned().unwrap_or_default()
+    }
+}
+impl BoxSkin {
+    /// The box as `into` sees it. Sides that aren't there stay untextured.
+    pub fn of(cube: &Cube, into: impl Fn(V3) -> V3) -> Option<Self> {
+        let (min, max) = cube.span(&into);
+        let mut skin = Self { min, max, faces: [None; 6] };
+        for s in &cube.sides {
+            let at = s.at.map(&into);
+            let n = cross(sub(at[1], at[0]), sub(at[2], at[1]));
+            let axis = (0..3).max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))?;
+            let [x, y] = plane(axis);
+            let corner = |high_x: bool, high_y: bool| {
+                let mid = |a: usize| (min[a] + max[a]) * 0.5;
+                let found = at.iter().position(|v| (v[x] > mid(x)) == high_x && (v[y] > mid(y)) == high_y)?;
+                Some(s.uv[found].map(|t| f64::from(t) * 16.0))
+            };
+            if let (Some(at), Some(a), Some(b)) = (corner(false, false), corner(true, false), corner(false, true)) {
+                skin.faces[axis * 2 + usize::from(n[axis] > 0.0)] =
+                    Some(Face { at, a: [a[0] - at[0], a[1] - at[1]], b: [b[0] - at[0], b[1] - at[1]] });
+            }
+        }
+        Some(skin)
+    }
+}
 
 /// A face's own two axes.
 fn plane(axis: usize) -> [usize; 2] {
@@ -375,7 +408,7 @@ pub fn painted(
 }
 
 /// Covers the mask's cells with rectangles of one look, at most `most` long.
-fn merge<K: Copy + PartialEq>(
+pub(crate) fn merge<K: Copy + PartialEq>(
     mask: &mut [Option<K>],
     most: usize,
     ns: usize,

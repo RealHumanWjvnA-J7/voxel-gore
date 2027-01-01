@@ -25,6 +25,13 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   brain in the skull.
 - **Footprints and drag marks.** Who walks through fresh blood carries it along and leaves prints that fade step by step. An
   open body that slides, is shoved or dragged leaves a trail. Both take their blood from where it was: none is made.
+- **Blood sticks.** Splashes stay on skin, clothes and armour of whoever is near a wound, run down, and move with them. What
+  walks through a pool gets bloody legs, and a blade that struck stays red. Rain and water wash it off; on the dead it stays.
+- **X-ray.** **B** makes the skin of creatures within 48 blocks nearly clear: ribs, skull, heart, lungs and guts show, less what
+  was shot away. **K** goes through bones, organs and both. Bodies on the ground too. It doesn't see through walls. Both keys are
+  under Options > Controls.
+- **Fresh Animations and its like.** Wounds, lost limbs and blood follow a resource pack's own model and animation, and its eyes
+  and ears stay until they are hit. See below.
 - **Chunks, brains and guts.** What a hit takes out flies: bits of flesh, chips of bone, and brain that sticks to walls
   and slides down. An opened belly lets its guts hang out, and a body cut in two is held together by them until they tear.
 - **Bodies can be moved.** Walk into a body or a chunk and it is shoved along. Look at one and press **N** to pick it up by
@@ -60,7 +67,7 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 
 These bleed while they live, and their wounds, lost limbs and ragdoll show when they die. Their shapes are close to the
 game's, not exact. Every other creature, and every mod's, bleeds when hit and otherwise dies as usual. So does a
-creature of the first table whose model a resource pack reshapes, and the console says so.
+creature of the first table whose own model isn't the one this mod knows, and the console says so.
 
 ## Install
 
@@ -124,8 +131,22 @@ and the limits. With ragdolls off you see the usual death.
 Blood has more of its own: its **resolution** (8, 16, 32 or 64 cells along a block; 64 needs a fast computer and holds at
 most 1024 block sides), switches for **spurting arteries** and for **footprints and drag marks**, how many times a second it **flows**, the **minutes** it stays (10 at first, 0 for good, until the
 most block sides is reached), and the two most-numbers above. **Chunks, brains and guts** have an amount, a switch for guts
-and the seconds they stay. **Dying bodies struggle** switches that off in worlds you host. **Sounds of wounds** sets how loud flesh and bone are. Blood is seen twice as far as
+and the seconds they stay. **Dying bodies struggle** switches that off in worlds you host. **Blood on skin and weapons** is a switch. **Sounds of wounds** sets how loud flesh and bone are. Blood is seen twice as far as
 bodies are drawn.
+
+## Resource packs with their own mob models
+
+Packs such as Fresh Animations replace a mob's model by a file (`.jem`, in `optifine/cem` or `emf/cem`) and move its bones by
+formulas. Horizon draws them itself. This mod reads the same file, checks that the bones it found are the ones the game draws,
+and matches each part of a body to the bone with a box of its shape. Then it asks the game where that bone is, every frame.
+
+- The console names each such creature once, and how many of its parts were found.
+- A part that isn't found has its wounds painted over the pack's model instead of cut into it.
+- A file that can't be read, or isn't the model the game draws, changes nothing: wounds are then drawn on the game's own shape.
+- Bodies on the ground wear the pack's texture, eyes, ears and hair, as they were when it died.
+
+**Made from the format's rules and tried with models written for the tests, not with Fresh Animations itself.** Please report a mob
+that looks wrong, with the pack's version and the console's line.
 
 ## Guns
 
@@ -164,8 +185,10 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **Looks.** Armour trims, players' capes, the clothes of babies and guns in hand are not drawn on bodies. What a creature
   drops as it dies is seen on its body too. Wounded living pigs, cows and chickens show the
   temperate texture (dead ones their own); villagers, sheep and the undead lose overlays such as clothes and wool on that part.
-- **Resource packs with their own mob models** (Fresh Animations and the like, `.jem` files) keep their head, eyes and
-  all, so on a living creature head wounds are painted on it rather than cut into it.
+- **X-ray.** Villagers, sheep, drowned, strays, bogged, zombie villagers and wolves wear a layer that mods can't make clear, so only
+  their insides are drawn, moved by this mod's own walk. Babies are left as they are.
+- **Blood on a held thing** tints all of it, and only swords, axes, other tools and maces. Creatures of the second table get none
+  on their skin while they live.
 - **Voxel size 2** has no visible bone in limbs, and so no hanging limbs.
 - **Ragdolls** start from the standing pose, not the one the creature died in. Only the dead struggle: the living don't
   stumble or clutch their wounds.
@@ -228,6 +251,9 @@ cargo horizon-mod build
 | `server.rs`, `client.rs`, `mesh.rs` | The two halves, and turning voxels into quads |
 | `blood.rs`, `stain.rs` | Drops and stains |
 | `artery.rs`, `tread.rs` | Stumps that spray, and feet that carry blood |
+| `soil.rs`, `client/soiling.rs` | Blood on bodies and in hands, and who gets it |
+| `rig.rs`, `client/rigs.rs` | Resource packs' models, and where a body's parts are in them |
+| `client/xray.rs` | The X-ray |
 | `config.rs` | Both sets of options |
 
 MIT. Written from scratch: no code, asset or texture of another mod is in it.
