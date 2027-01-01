@@ -38,6 +38,7 @@ mod hats;
 mod jelly;
 mod organs;
 mod panel;
+mod pictures;
 mod rigs;
 mod soiling;
 mod xray;
@@ -229,6 +230,11 @@ struct Scene {
     lying: HashMap<u32, Lying>,
     eye: V3,
     rng: u64,
+    /// The last frame's share of a tick, how much the sky is darkened, and what other cameras' pictures
+    /// have of the blood.
+    partial: f64,
+    dark: i32,
+    sent: pictures::Sent,
 }
 /// Handles into the game's resources, good until they are loaded anew.
 #[derive(Clone, Copy, Default)]
@@ -539,6 +545,7 @@ impl Client {
         let s = &mut *s;
         let Some(looks) = s.looks else { return };
         let (far, partial) = (looks.blood_distance(), f64::from(partial));
+        s.partial = partial;
         let mut quads: Vec<WorldQuad> = Vec::new();
         let flat = |q: [V3; 4], argb: u32| WorldQuad::new(q, argb, WorldDepth::Tested);
 
@@ -1075,6 +1082,18 @@ fn inside(tissue: Tissue, paint: Paint) -> u32 {
         (Tissue::Slime, _) => 0x86_C86A,
         (Tissue::Magma, Paint::Organ) => 0xFF_B838,
         (Tissue::Magma, _) => 0xC0_4410,
+        (Tissue::Sulfur, Paint::Organ) => 0xFF_F08A,
+        (Tissue::Sulfur, _) => 0xCE_B62C,
+        (Tissue::Fire, Paint::Bone) => 0x8A_4A10,
+        (Tissue::Fire, Paint::Organ) => 0xFF_E070,
+        (Tissue::Fire, _) => 0xF0_8A18,
+        (Tissue::Snow, _) => 0xE6_F0F6,
+        (Tissue::Spirit, Paint::Bone) => 0xD8_F0FA,
+        (Tissue::Spirit, Paint::Organ) => 0xFF_FFFF,
+        (Tissue::Spirit, _) => 0x74_BEE0,
+        (Tissue::Sculk, Paint::Bone) => 0xC8_C4A8,
+        (Tissue::Sculk, Paint::Organ) => 0x2A_C8C4,
+        (Tissue::Sculk, _) => 0x0E_3A44,
         (Tissue::Insect, Paint::Bone) => 0x4A_3B30,
         (Tissue::Insect, Paint::Organ) => 0x8E_8A3C,
         (Tissue::Insect, _) => 0x77_6A32,
@@ -1126,7 +1145,7 @@ fn heard(tissue: Tissue, class: Class, e: &Splash) -> [Option<(&'static str, f32
         true if wet >= 4 => Some(("minecraft:entity.slime.squish_small", 0.45, 0.75)),
         _ => None,
     };
-    let bone = (e.bone >= 2 && tissue != Tissue::Metal).then_some(("minecraft:block.bone_block.break", 0.5, 1.3));
+    let bone = (e.bone >= 2 && !matches!(tissue, Tissue::Metal | Tissue::Snow)).then_some(("minecraft:block.bone_block.break", 0.5, 1.3));
     [flesh, bone]
 }
 /// The colours of brain and of guts.
@@ -1138,6 +1157,10 @@ fn soft(tissue: Tissue) -> (u32, u32) {
         Tissue::Insect => (0xB8_B872, 0xA0_9A4C),
         Tissue::Slime => (0x7C_C05E, 0x6A_B04E),
         Tissue::Magma => (0xE0_6818, 0xD0_5810),
+        Tissue::Sulfur => (0xE8_DC60, 0xCE_B62C),
+        Tissue::Fire => (0xFF_D860, 0xF0_8A18),
+        Tissue::Spirit => (0xDA_F2FC, 0x8E_D4EE),
+        Tissue::Sculk => (0x2A_C8C4, 0x14_7078),
         _ => (0xDC_A7A4, 0xCB_8078),
     }
 }
@@ -1868,7 +1891,7 @@ impl Scene {
                 texture.clone_from(own);
             }
         }
-        if SPECIES[species].tissue == Tissue::Magma {
+        if matches!(SPECIES[species].tissue, Tissue::Magma | Tissue::Sulfur) {
             // Its shell is made of slices that no cube's skin fits.
             skin = None;
         }
@@ -2143,6 +2166,7 @@ impl Scene {
         let host: &dyn ClientHost = host;
         let Some(level) = level else { return };
         let ground = Here::new(host, level, looks);
+        self.dark = ground.dark;
         self.hang_guts(host, &ground, looks, &mut rng);
         self.let_fall(host, &ground, &mut rng);
         self.hats_tick(host, &ground, &mut rng);
@@ -3192,6 +3216,22 @@ mod tests {
         let mut bones = Paper::default();
         client.scene().insides_first(&still(4), i, false, &mut bones);
         assert!(of(&bones, "voxel_gore:entity/bone") && !of(&bones, "voxel_gore:entity/brain"));
+    }
+    /// Writes every kind's boxes to a file, to be looked at: `<kind> <part's role> <8 corners>`, in blocks.
+    #[test]
+    fn shapes() {
+        let Some(file) = std::env::var_os("VOXEL_GORE_SHAPES") else { return };
+        let mut out = String::new();
+        for s in SPECIES {
+            for p in s.body.parts {
+                for b in p.boxes {
+                    let corner = |i: usize| std::array::from_fn(|a| f64::from(b.min[a]) + if i >> a & 1 == 1 { f64::from(b.size[a]) } else { 0.0 });
+                    let at: Vec<String> = (0..8).flat_map(|i| crate::model::model_to_entity(p.rest().apply(corner(i)), s.scale)).map(|v| format!("{v:.3}")).collect();
+                    out.push_str(&format!("{} {:?} {}\n", &s.kind[10..], p.role, at.join(" ")));
+                }
+            }
+        }
+        std::fs::write(file, out).unwrap();
     }
     /// Writes bodies to a file as quads, to be looked at: where, which texture, what colour.
     #[test]

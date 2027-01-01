@@ -463,7 +463,8 @@ mod tests {
     use crate::voxel::BodyState;
 
     fn remains(kind: &str) -> Remains {
-        let layout = Layout::of(species_index(kind).unwrap(), 1);
+        let i = species_index(kind).unwrap();
+        let layout = Layout::of(i, crate::model::SPECIES[i].fineness(1));
         let mut body = BodyState::whole(layout);
         body.parts[0].gone.set(30, true);
         body.parts.last_mut().unwrap().hurt.set(9, true);
@@ -513,7 +514,7 @@ mod tests {
     #[test]
     fn a_detailed_body_costs_not_much_more() {
         for s in crate::model::SPECIES {
-            let layout = Layout::of(species_index(s.kind).unwrap(), 0);
+            let layout = Layout::of(species_index(s.kind).unwrap(), s.fineness(0));
             let mut r = remains(s.kind);
             r.layout = layout;
             let mut body = BodyState::whole(layout);
@@ -536,16 +537,20 @@ mod tests {
     }
     #[test]
     fn a_death_costs_little_on_the_wire() {
-        let mut most = 0;
+        let (mut most, mut whose) = (0, "");
         for s in crate::model::SPECIES {
             let r = remains(s.kind);
             let doll = Ragdoll::new(r.layout, &r.parts, &r.stand);
             let frame = Motion::of(Phase::Moving, &doll).encode().len();
-            most = most.max(r.encode().len());
+            let size = r.encode().len();
+            if size > most {
+                (most, whose) = (size, s.kind);
+            }
             // A spider is twenty pieces, most others eleven.
             assert!(frame < 55 * r.parts.pieces.len() + 100, "{}: {frame}", s.kind);
         }
-        assert!(most < 6000, "{most}");
+        // A ravager is ten cows; that much is sent once.
+        assert!(most < 11_000, "{whose}: {most}");
     }
     #[test]
     fn key_frames_cross_and_refuse_nonsense() {

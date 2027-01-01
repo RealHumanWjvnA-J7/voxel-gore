@@ -63,11 +63,18 @@ impl Anatomy {
         if layout.tissue.bleeds() && out.organs.is_empty() {
             out.organs = all(Role::Torso, &[Mat::Flesh, Mat::Organ]);
         }
+        if layout.tissue.bleeds() && out.organs.is_empty() {
+            // As thin as a parrot or a bat.
+            out.organs = all(Role::Torso, &[Mat::Skin, Mat::Bone]);
+        }
         if layout.tissue.bleeds() && out.heart.is_empty() {
             out.heart.clone_from(&out.organs);
         }
         if out.spine.is_empty() {
             out.spine = all(Role::Torso, &[Mat::Bone]);
+        }
+        if out.spine.is_empty() {
+            out.spine = all(Role::Torso, &[Mat::Skin]);
         }
         out
     }
@@ -137,7 +144,7 @@ impl Sort {
     pub fn of(kind: &str, tissue: Option<Tissue>) -> Self {
         let name = kind.rsplit(':').next().unwrap_or(kind);
         match tissue {
-            Some(Tissue::Bone | Tissue::Metal | Tissue::Slime | Tissue::Magma) => Self::Dry,
+            Some(t) if t.solid() || t.jelly() || t == Tissue::Fire => Self::Dry,
             Some(Tissue::Rotten) => Self::Undead,
             Some(_) => Self::Alive,
             None if ["skeleton", "golem", "shulker", "blaze", "breeze", "vex", "allay"].iter().any(|n| name.contains(n)) => Self::Dry,
@@ -538,7 +545,7 @@ mod tests {
     #[test]
     fn a_whole_body_is_whole_and_has_all_that_matters() {
         for s in crate::model::SPECIES {
-            for vs in [0, 1] {
+            for vs in [0, 1, 2] {
                 let layout = Layout::of(species_index(s.kind).unwrap(), vs);
                 let a = layout.anatomy();
                 assert_eq!(Parts::of(layout, &BodyState::whole(layout)), Parts::WHOLE, "{}", s.kind);

@@ -17,7 +17,7 @@ push_bodies = true
 carry_bodies = true
 # Mobs with a body of voxels live and die by what is left of it: blood, brain, heart, spine and organs. A weapon that
 # takes the last of their health knocks them down, and their wounds decide. Falls, fire, water and the like kill as
-# ever, and so does everything for players, slimes, golems and mobs without such a body. false is the game's own way.
+# ever, and so does everything for players, slimes, golems, bosses and mobs without such a body. false is the game's own way.
 vitals = true
 # Mobs that can't stay up fall down alive. They try to get up, and sometimes do. false kills those at once whose
 # health a weapon took.

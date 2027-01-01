@@ -6,7 +6,8 @@ voxels: hits carve them where they land, limbs hang by their flesh and come off,
 > **Early.** It is tested and builds against the real SDK, but it is written without a running game: what it looks and
 > feels like is only known from players' reports. [The in-game checklist](docs/TESTING.md) says what to look for.
 
-Pinned to Horizon `66610a2` (Minecraft 26.4.1, 2026-12-30). It uses the mod API alone: no mixins, no other crates.
+Pinned to Horizon `66610a2` (Minecraft 26.4.1, 2026-12-30). It uses the mod API, no other crates, and one mixin, which
+draws blood into other cameras' pictures and ties each version to that build.
 What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md).
 
 ## What it does
@@ -28,6 +29,7 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   open body that slides, is shoved or dragged leaves a trail. Both take their blood from where it was: none is made.
 - **Blood sticks.** Splashes stay on skin, clothes and armour of whoever is near a wound, run down, and move with them. What
   walks through a pool gets bloody legs, and a blade that struck stays red. Rain and water wash it off; on the dead it stays.
+- **In scopes too.** Blood, drops and bits show in the picture of any other camera a mod has: a gun's scope, a mirror, a monitor.
 - **X-ray.** **B** makes the skin of creatures within 48 blocks nearly clear: ribs, skull, heart, lungs and guts show, less what
   was shot away. **K** goes through bones, organs and both. Bodies on the ground too. It doesn't see through walls. Both keys are
   under Options > Controls.
@@ -74,11 +76,14 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 | Bodies once dead | |
 |---|---|
 | Animals | horse, donkey, mule, skeleton and zombie horse, llama, trader llama, camel, camel husk, goat, wolf, fox, cat, ocelot, rabbit, polar bear, panda, turtle, armadillo |
-| Monsters | hoglin, zoglin, zombie villager, frostbite, parched, pillager, vindicator, evoker, illusioner, magma cube |
+| Monsters | hoglin, zoglin, zombie villager, frostbite, parched, pillager, vindicator, evoker, illusioner, magma cube, ravager, vex, phantom, ghast, blaze, breeze, shulker, silverfish, endermite, guardian, elder guardian, warden, wither, giant |
+| In the air and water | parrot, bee, bat, allay, happy ghast, squid, glow squid, cod, salmon, tropical fish, pufferfish, dolphin, axolotl, tadpole, frog, nautilus, zombie nautilus |
+| More | sniffer, strider, snow golem, copper golem, sulfur cube, mannequin |
 | Babies | of every creature in both tables, at half size |
 
 These bleed while they live, and their wounds, lost limbs and ragdoll show when they die. Their shapes are close to the
-game's, not exact. Every other creature, and every mod's, bleeds when hit and otherwise dies as usual. So does a
+game's, not exact. Blazes burn inside, snow golems crumble, wardens are of sculk, and allays, vexes and breezes of light.
+The ender dragon and the creaking, and every mod's creatures, bleed when hit and otherwise die as usual. So does a
 creature of the first table whose own model isn't the one this mod knows, and the console says so.
 
 ## Install
@@ -159,7 +164,7 @@ Every mob has them. Look at one within 20 blocks and the panel shows them; **U**
 | Action | What it is at: eating, farming, working, wandering, hunting, shooting, fleeing, bleeding out and 34 more. Most mobs' own goals tell; for those with a brain instead (villagers, piglins) it goes by the hour, their work and how they move |
 | Mood | Calm, happy (tame or young), worried, scared, panicked, angry (it hunts), hurting, sad or PTSD (it saw others die), unconscious. The undead are hungry, skeletons and golems mindless |
 
-For mobs of the two tables below, except slimes and golems, **weapons no longer kill by health**:
+For mobs of the two tables below, except slimes, golems and bosses, **weapons no longer kill by health**:
 
 - A destroyed brain or heart, or too little blood, kills, however much health there was. So does bleeding, later.
 - A weapon that takes the last of their health knocks them down. What their wounds are decides whether they get up.
@@ -220,6 +225,8 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
   on a swinging arm may land on the trunk.
 - **On their feet, living creatures don't ragdoll.** They do once they are down. A player who doesn't draw a body that lies (too
   many, too far, or ragdolls off) sees the mob stand still there. Who stands up again snaps into the game's own pose.
+- **What has no legs** (bats, fish, ghasts) can't get up: if it has it in it, it comes round after five to eighteen seconds, and
+  takes off or swims on. Who rides one that falls is thrown off.
 - **Loose bodies** (horses and the others of the second table) that lost a limb don't get up: the game can't draw them without it.
 - **A lost arm** drops its item once. The API can't stop a player from selecting another.
 - **Pieces** don't collide with each other or with entities. `simple` has no joints, and doesn't pretend to.
@@ -304,6 +311,7 @@ cargo horizon-mod build
 | `client/jelly.rs` | Slimes |
 | `client/hats.rs`, `client/organs.rs`, `dress.rs` | Hats that come off, organs that fall out, clothes and how they tear |
 | `server/doing.rs` | What a mob is at |
+| `views.rs`, `client/pictures.rs`, `mixins/view_drawn.rs` | Blood in the pictures of other cameras |
 | `config.rs` | Both sets of options |
 
 MIT. Written from scratch: no code, asset or texture of another mod is in it.

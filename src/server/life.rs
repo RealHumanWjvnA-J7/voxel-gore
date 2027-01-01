@@ -236,7 +236,7 @@ impl World {
         let (layout, state, blow) = match self.wounded.get(&e.id()) {
             Some(w) => (w.layout, w.state.clone(), w.blow.filter(|b| self.tick - b.0 <= 5).map(|b| (b.1, b.2))),
             None => {
-                let layout = Layout::of(species, config.voxels());
+                let layout = Layout::of(species, SPECIES[species].fineness(config.voxels()));
                 (layout, BodyState::whole(layout), None)
             }
         };
@@ -270,6 +270,13 @@ impl World {
             Some((at, push)) => d.strike(at, mul(push, 0.8), 0.0),
             None => d.strike([0.05, 1.0, 0.03], [0.3, 0.0, 0.4], 0.0),
         })?;
+        // Who rode it, or what it rode, goes on without it.
+        if e.is_vehicle(host) == Some(true) {
+            e.eject_passengers(host);
+        }
+        if e.is_passenger(host) == Some(true) {
+            e.stop_riding(host);
+        }
         mob.stop(host);
         let _ = mob.set_ai_paused(host, true);
         Some(())
@@ -372,7 +379,7 @@ impl World {
                 }
                 continue;
             }
-            if l.doll.stood {
+            if l.doll.stood || SPECIES[l.remains.layout.species].legless() && comes_round(&l.remains.life, d.ticks) {
                 up.push(i);
                 continue;
             }
@@ -540,6 +547,11 @@ fn rises(layout: &Layout, state: &BodyState, v: &Vitals) -> f64 {
     let maimed = SPECIES[layout.species].loose && Parts::of(layout, state).lame > 0.0;
     if maimed { 0.0 } else { v.may_rise() }
 }
+/// Whether one with no legs to get up on, a bat or a fish, comes round at this tick of lying there.
+fn comes_round(life: &Life, ticks: u64) -> bool {
+    let dice = life.seed.wrapping_mul(0x9E37_79B9);
+    ticks == 100 + u64::from(dice >> 8 & 0xFF) && f64::from(dice >> 20) / 4096.0 < life.rises
+}
 /// Its mind is its own again.
 pub fn wake(host: &mut dyn ServerHost, e: EntityRef) {
     if let Some(mob) = host.mob(e) {
@@ -610,7 +622,7 @@ mod tests {
             assert_eq!(bodily(&config, kind), yes, "{kind}");
         }
         assert!(lives_by_them(&config, "minecraft:zombie") && lives_by_them(&config, "minecraft:cow"));
-        for no in ["minecraft:player", "minecraft:slime", "minecraft:iron_golem", "minecraft:ghast"] {
+        for no in ["minecraft:player", "minecraft:slime", "minecraft:iron_golem", "minecraft:ender_dragon"] {
             assert!(!lives_by_them(&config, no), "{no}");
         }
     }
@@ -667,5 +679,12 @@ mod tests {
             state.lose(layout, part);
             assert_eq!(rises(layout, &state, &v) > 0.0, up, "{kind}");
         }
+    }
+    #[test]
+    fn some_bats_take_off_again() {
+        let life = |seed, rises| Life { seed, rises, living: true, ..Life::default() };
+        let up = |rises| (0..300).filter(|s| (0..640).any(|t| comes_round(&life(*s, rises), t))).count();
+        assert_eq!(up(0.0), 0);
+        assert!((120..240).contains(&up(0.6)), "{}", up(0.6));
     }
 }

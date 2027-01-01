@@ -387,7 +387,7 @@ fn material(def: &PartDef, g: &Grid, c: [usize; 3], tissue: Tissue, vs: u8) -> M
         Role::Head if depth < 1.0 + thick => Mat::Bone,
         Role::Head => Mat::Organ,
         // A jelly has a core, and no bones.
-        Role::Torso if matches!(tissue, Tissue::Slime | Tissue::Magma) => {
+        Role::Torso if tissue.jelly() => {
             if off.iter().all(|o| *o < 2.0) { Mat::Organ } else { Mat::Flesh }
         }
         Role::Torso => {
@@ -452,7 +452,7 @@ impl BodyState {
     /// Whether the limb still works: it is there past its middle and doesn't dangle.
     pub fn works(&self, layout: &Layout, i: usize) -> bool {
         let (p, s) = (&layout.parts[i], &self.parts[i]);
-        s.hang.is_none() && (0..p.len()).any(|v| p.slice(v) * 2 >= p.slices() && !s.gone.get(v))
+        s.hang.is_none() && (0..p.len()).any(|v| p.slice(v) * 2 >= p.slices().min(p.slices() * 2 - 2) && !s.gone.get(v))
     }
     /// Part `i` leaves the body whole.
     #[cfg(test)]
@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn a_whole_body_is_small_on_the_wire_however_hurt() {
         for (i, s) in SPECIES.iter().enumerate() {
-            let layout = Layout::of(i, 1);
+            let layout = Layout::of(i, s.fineness(1));
             let mut state = BodyState::whole(layout);
             for p in &mut state.parts {
                 p.gone.set(0, true);
@@ -730,7 +730,7 @@ mod tests {
                 p.hang = Some(1);
             }
             let size = state.encode(layout).len();
-            assert!(size < 2600, "{}: {size}", s.kind);
+            assert!(size < 2600.max(layout.voxels() / 3), "{}: {size}", s.kind);
         }
     }
     #[test]

@@ -312,6 +312,10 @@ impl Blood {
     }
 
     /// The drops to draw, each no thinner than the eye can see.
+    /// No drop is in the air.
+    pub fn dry(&self) -> bool {
+        self.drops.is_empty()
+    }
     pub fn streaks(&self, eye: V3, partial: f64, far: f64, mut show: impl FnMut(Streak)) {
         for d in &self.drops {
             let at = add(d.before, mul(sub(d.p, d.before), partial));

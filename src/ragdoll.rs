@@ -366,7 +366,7 @@ impl Ragdoll {
                 })
             })
             .collect();
-        Self {
+        let mut doll = Self {
             feet: vec![false; bodies.len()],
             bodies,
             links,
@@ -380,7 +380,16 @@ impl Ragdoll {
             float: 1.05,
             hold: None,
             stood: false,
+        };
+        // A squid's arms hang far below its box: on the ground it comes to lie higher than it was.
+        let sunk = -doll.lowest();
+        if sunk > 0.1 {
+            for b in &mut doll.bodies {
+                b.pose.p[1] += sunk;
+                (b.before, b.mark) = (b.pose, b.pose);
+            }
         }
+        doll
     }
 
     /// Whether it is on its way up.
@@ -994,10 +1003,10 @@ mod tests {
             }
             let high = r.bodies.iter().map(|b| b.pose.p[1]).fold(0.0, f64::max);
             assert!(r.ticks < MAX_TICKS, "{} never lay still", s.kind);
-            assert!(worst < 0.12, "{} came {worst} apart", s.kind);
+            assert!(worst < 0.12 * s.scale.max(1.0), "{} came {worst} apart", s.kind);
             assert!(lowest(&r) > -0.06, "{} sank to {}", s.kind, lowest(&r));
             assert!(high < top, "{} is still at {high}", s.kind);
-            assert!(top < 6.0, "{} flew to {top}", s.kind);
+            assert!(top < 6.0_f64.max(3.2 * s.scale), "{} flew to {top}", s.kind);
         }
     }
     const LONG: Life = Life { seconds: 5.0, seed: 1, wound: None, hard: 0.0, living: false, rises: 0.0 };
@@ -1109,10 +1118,10 @@ mod tests {
                 r.tick(&solids, |_| false);
                 worst = worst.max(r.gap());
                 let (at, v) = r.middle();
-                assert!(at[1] < 2.6 * s.scale && at[0].hypot(at[2]) < 4.5, "{} at {at:?}", s.kind);
+                assert!(at[1] < 2.6 * s.scale && at[0].hypot(at[2]) < 4.5_f64.max(2.0 * s.scale), "{} at {at:?}", s.kind);
                 fast = fast.max(len(v));
             }
-            assert!(worst < 0.16, "{} came {worst} apart", s.kind);
+            assert!(worst < 0.16 * s.scale.max(1.0), "{} came {worst} apart", s.kind);
             assert!(fast < 12.0, "{} went {fast}", s.kind);
             assert!(lowest(&r) > -0.08, "{} sank to {}", s.kind, lowest(&r));
         }

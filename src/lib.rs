@@ -25,6 +25,7 @@ mod soil;
 mod stain;
 mod state;
 mod tread;
+pub mod views;
 mod vitals;
 mod voxel;
 
@@ -334,6 +335,7 @@ impl Hooks for Mod {
         self.client.clear();
     }
     fn client_setup(&self, host: &mut dyn ClientHost, _: &mut ClientSetupEvent) {
+        views::watch(&self.client);
         self.client.equip(host);
     }
     fn standalone_models(&self, _: &RegistrationContext, event: &mut StandaloneModelsEvent<'_>) {

@@ -192,8 +192,9 @@ struct Face {
     shows: Option<[usize; 4]>,
     stale: bool,
     looked: u32,
-    /// The looks changed since they were last taken.
+    /// The looks changed since they were last taken, and which state of all the faces' they are in.
     dirty: bool,
+    state: u32,
     taken: bool,
     patches: Option<Vec<([V3; 4], u32)>>,
 }
@@ -228,6 +229,7 @@ pub struct Films {
     drips: Vec<Drip>,
     now: u32,
     asks: usize,
+    states: u32,
     /// The most faces with blood on them.
     pub most: usize,
     /// Ticks blood stays, or 0 for good.
@@ -247,6 +249,7 @@ impl Default for Films {
             drips: Vec::new(),
             now: 0,
             asks: ASKS,
+            states: 1,
             most: 1000,
             life: 0,
             every: 1,
@@ -273,9 +276,9 @@ impl Films {
         self.index.is_empty() && self.late.is_empty()
     }
     pub fn wipe(&mut self) {
-        let keep = (self.side, self.most, self.life, self.every, self.now);
+        let keep = (self.side, self.most, self.life, self.every, self.now, self.states + 1);
         *self = Self::default();
-        (self.side, self.most, self.life, self.every, self.now) = keep;
+        (self.side, self.most, self.life, self.every, self.now, self.states) = keep;
     }
 
     pub fn cell(&self, p: V3, n: V3) -> (Cell, f64) {
@@ -341,6 +344,7 @@ impl Films {
             matches!(spot, Spot::On(p) if (p - plane).abs() < 0.01)
         });
         self.asks = self.asks.saturating_sub(5);
+        self.states += 1;
         let face = Box::new(Face {
             key,
             plane,
@@ -356,6 +360,7 @@ impl Films {
             stale: true,
             looked: 0,
             dirty: true,
+            state: self.states,
             taken: false,
             patches: None,
         });
@@ -743,6 +748,7 @@ impl Films {
         let Some(f) = self.faces[slot].as_mut() else { return };
         f.stale = false;
         let mut shows: Option<[usize; 4]> = None;
+        let mut changed = false;
         f.looked = now;
         let light = f.light;
         let mut last: Option<(Dab, u32)> = None;
@@ -768,10 +774,19 @@ impl Films {
             if f.looks[i] != look {
                 f.looks[i] = look;
                 f.dirty = true;
+                changed = true;
                 f.patches = None;
             }
         }
         f.shows = shows;
+        if changed {
+            self.states += 1;
+            f.state = self.states;
+        }
+    }
+    /// A face's colours, and a number that no other colours of any face have had.
+    pub fn state(&self, slot: usize) -> (u32, &[u32]) {
+        self.faces[slot].as_ref().map_or((0, &[]), |f| (f.state, &f.looks))
     }
 
     /// The faces to draw, at most `most` of them, the nearest: those that show and that the eye is

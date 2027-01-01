@@ -9,7 +9,7 @@ use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
 use crate::dress::{Worn, worn};
 use crate::math::{Rng, V3, add, finite, len, looking, mul, norm_or, sub};
-use crate::model::{JELLY_WIDE, Role, SPECIES, Tissue, category, species_index};
+use crate::model::{Role, SPECIES, Tissue, category, species_index};
 use crate::nerve::Life;
 use crate::ragdoll::{Assembly, Ragdoll, Stand, Walker, assemble};
 use crate::state::{
@@ -381,9 +381,9 @@ fn stand(host: &dyn ServerHost, e: EntityRef, species: usize) -> Stand {
         .unwrap_or(1.0);
     let grown = if baby(host, e) { 0.5 } else { 1.0 };
     // A jelly's size shows in nothing but how wide it is.
-    let size = match SPECIES[species].sized() {
-        true => e.dimensions(host).map_or(1.0, |d| d[0]) / JELLY_WIDE / scale.max(0.06),
-        false => 1.0,
+    let size = match SPECIES[species].wide() {
+        Some(wide) => e.dimensions(host).map_or(1.0, |d| d[0] / wide) / scale.max(0.06),
+        None => 1.0,
     };
     Stand {
         yaw: f64::from(e.body_yaw(host).unwrap_or_default()),
@@ -430,7 +430,9 @@ fn charred(damage_type: &str) -> u8 {
 /// What fire does nothing to.
 fn fireproof(species: usize) -> bool {
     let s = &SPECIES[species];
-    let nether = ["zombified_piglin", "wither_skeleton", "zoglin", "magma_cube"];
+    let nether = [
+        "zombified_piglin", "wither_skeleton", "zoglin", "magma_cube", "blaze", "strider", "ghast", "wither", "warden", "shulker", "vex",
+    ];
     s.tissue == Tissue::Metal || nether.iter().any(|n| s.kind.trim_start_matches("minecraft:") == *n)
 }
 /// Ticks between two looks at whether a body burns, and how much it chars by then.
@@ -652,7 +654,7 @@ impl World {
         // While it lives the game draws it whole, so nothing of it may come off yet.
         let whole = SPECIES[species].loose || baby(host, e);
         let w = self.wounded.entry(hit.entity).or_insert_with(|| {
-            let layout = Layout::of(species, config.voxels());
+            let layout = Layout::of(species, SPECIES[species].fineness(config.voxels()));
             Wounded {
                 entity: e,
                 layout,
@@ -795,7 +797,7 @@ impl World {
                 (w.layout, w.state, fresh.map(|b| (b.1, b.2)))
             }
             None => {
-                let layout = Layout::of(species, config.voxels());
+                let layout = Layout::of(species, SPECIES[species].fineness(config.voxels()));
                 (layout, BodyState::whole(layout), None)
             }
         };

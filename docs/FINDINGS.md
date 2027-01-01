@@ -7,7 +7,8 @@ Nothing here was seen in a running game: Minecraft's assets could not be downloa
 ## Pipeline
 
 `cargo horizon-mod new`, then `build`, on the untouched template: packs the `.hmod` and compiles a Linux
-library against the SDK. No mixin is used, so direct builds work and the tool calls the package portable.
+library against the SDK. Since 0.11.0 there is one mixin, so the tool packs the mod and leaves the library to the
+launcher, and a version fits only the build it is pinned to.
 
 ## Damage events
 
@@ -73,6 +74,15 @@ player who carries one draws a point of it to their hand. The server decides bot
 - A slime's jelly is a layer of the game's own that can't be hidden: a wounded one is drawn whole in `render_living_pre`, and
   that is cancelled. `textured_quad` with `entity_translucent` draws clear faces, sorted, from a texture made at run time.
 - The SDK's test host has no mobs, health or AI, so the way from a hit to a body that stands up again is tested in parts only.
+
+## Other cameras
+
+- `world_views` draws the level again for a mod's camera, with entities and without anything drawn in
+  `submit_custom_geometry`, by any mod. So lying blood, drops and bits were missing in gun mods' scopes.
+- `horizon_mod_render::render::world_view_drawn` runs once for each such picture, with its depth, matrix and encoder. It is a
+  place for mixins alone. Several mods' rows there all run, and the order doesn't matter: the picture is used later.
+- That code can't be built by `cargo test`. It was compiled against the engine's own crate, and run on a software graphics
+  card with a stand-in world: blood lies where it is, and what is behind a wall is hidden.
 
 ## Blood and bits
 

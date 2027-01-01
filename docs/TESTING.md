@@ -112,6 +112,12 @@ Set the same preset in the rules file and the settings page. In each cell, check
 - [ ] Open a chest with an axe or a shotgun: heart, lungs and liver fall out, bleed, and can be kicked.
 - [ ] A body with open wounds bleeds on for a minute or so. One beaten to death with fists doesn't.
 
+- [ ] With a gun mod whose scope shows a picture (TaCZ 0.10 or later): blood on the ground and walls, drops in the air and bits
+      show in it, in place, and not through walls. By day, at night and under a shader pack.
+- [ ] One of each that is new in 0.11: ghast, blaze, bee, squid, cod, phantom, warden, ravager, snow golem, shulker. It is hit where
+      you aim, its body looks like it, and comes to rest. A happy ghast with riders. A bat that comes round and flies off.
+- [ ] The wither and the warden fight on until their health is gone.
+
 - [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and
       wide as before. Turn it on and off in mid-game. Note the frame rate with ten bodies about.
 
