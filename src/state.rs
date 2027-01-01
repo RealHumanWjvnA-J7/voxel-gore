@@ -160,7 +160,7 @@ impl Remains {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Out::default();
         let species = &crate::model::SPECIES[self.layout.species];
-        o.u8(4);
+        o.u8(5);
         o.u8(species.kind.len() as u8);
         o.0.extend(species.kind.bytes());
         o.u8(self.layout.vs);
@@ -185,6 +185,8 @@ impl Remains {
         o.f32(self.life.seconds);
         o.u32(self.life.seed);
         o.f32(self.life.hard);
+        o.f32(self.life.rises);
+        o.u8(self.life.living.into());
         o.u8(self.life.wound.is_some().into());
         self.life.wound.iter().flatten().for_each(|v| o.f32(*v));
         o.u8(self.parts.pieces.len() as u8);
@@ -229,7 +231,7 @@ impl Remains {
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut i = In(bytes);
-        if i.u8()? != 4 {
+        if i.u8()? != 5 {
             return None;
         }
         let n = usize::from(i.u8()?);
@@ -263,6 +265,8 @@ impl Remains {
             seconds: i.f32()?.clamp(0.0, 60.0),
             seed: i.u32()?,
             hard: i.f32()?,
+            rises: i.f32()?.clamp(0.0, 1.0),
+            living: i.u8()? != 0,
             wound: None,
         };
         if i.u8()? != 0 {
@@ -353,6 +357,8 @@ pub struct Motion {
     pub lived: u32,
     /// How charred it is: 255 is black all over.
     pub burnt: u8,
+    /// Its owner isn't dead.
+    pub living: bool,
     /// The entity that carries it, the piece it holds and where on that.
     pub held: Option<(u32, u8, V3)>,
     /// Each piece's pose, speed and spin.
@@ -365,6 +371,7 @@ impl Motion {
             phase,
             lived: r.lived,
             burnt: 0,
+            living: false,
             held: None,
             pieces: r.bodies.iter().map(piece).collect(),
         }
@@ -378,6 +385,7 @@ impl Motion {
             Phase::Sinking => 2,
         });
         o.u8(self.burnt);
+        o.u8(self.living.into());
         if self.phase == Phase::Moving {
             o.u32(self.lived);
             if let Some((by, piece, at)) = &self.held {
@@ -404,6 +412,7 @@ impl Motion {
             _ => return None,
         };
         let burnt = i.u8()?;
+        let living = i.u8()? != 0;
         let lived = if phase == Phase::Moving { i.u32()? } else { 0 };
         let held = if kind == 3 { Some((i.u32()?, i.u8()?, i.v3()?)) } else { None };
         let mut pieces = Vec::new();
@@ -422,7 +431,7 @@ impl Motion {
         }
         let there = |h: &(u32, u8, V3)| usize::from(h.1) < pieces.len();
         let held = held.filter(there);
-        Some(Self { phase, lived, burnt, held, pieces })
+        Some(Self { phase, lived, burnt, living, held, pieces })
     }
 }
 
@@ -436,7 +445,7 @@ mod tests {
         let layout = Layout::of(species_index(kind).unwrap(), 1);
         let mut body = BodyState::whole(layout);
         body.parts[0].gone.set(30, true);
-        body.parts[1].hurt.set(9, true);
+        body.parts.last_mut().unwrap().hurt.set(9, true);
         Remains {
             layout,
             victim: 77,
@@ -451,7 +460,7 @@ mod tests {
                 vel: [0.0; 3],
             },
             parts: assemble(layout, &body, true),
-            life: Life { seconds: 6.5, seed: 77, wound: Some([1.0, 2.5, -3.0]), hard: 4.0 },
+            life: Life { seconds: 6.5, seed: 77, wound: Some([1.0, 2.5, -3.0]), hard: 4.0, living: true, rises: 0.25 },
             worn: vec![
                 Worn::Layer { layer: "minecraft:sheep#wool".into(), texture: "a/b".into(), tint: 0xFF_8800 },
                 Worn::Gear {
@@ -537,7 +546,7 @@ mod tests {
         assert!(Motion::decode(&[]).is_none());
         assert!(Motion::decode(&[9]).is_none());
         let mut bad = Motion::of(Phase::Settled, &doll).encode();
-        bad[2..6].copy_from_slice(&f32::NAN.to_le_bytes());
+        bad[3..7].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(Motion::decode(&bad).is_none());
     }
 }

@@ -54,6 +54,10 @@ pub struct Server {
     pub carry_bodies: bool,
     /// Fire and lava char them.
     pub burn_bodies: bool,
+    /// Mobs with a body live and die by their vitals: weapons alone don't kill by health.
+    pub vitals: bool,
+    /// Those that can't stay up fall alive, and may get up again.
+    pub knockdowns: bool,
     /// The dead burst on a very long fall, and a heavy blow crushes what it kills.
     pub burst: bool,
     pub hang_chance: f64,
@@ -87,6 +91,8 @@ impl Server {
             push_bodies: true,
             carry_bodies: true,
             burn_bodies: true,
+            vitals: preset != Preset::Off,
+            knockdowns: preset != Preset::Off,
             burst: preset >= Preset::Medium,
             hang_chance: preset.pick([0.0, 0.0, 0.6, 0.5, 0.3]),
             ragdolls: if preset == Preset::Off {
@@ -203,6 +209,8 @@ impl Server {
             "push_bodies" => self.push_bodies = yes(value)?,
             "carry_bodies" => self.carry_bodies = yes(value)?,
             "burn_bodies" => self.burn_bodies = yes(value)?,
+            "vitals" => self.vitals = yes(value)?,
+            "knockdowns" => self.knockdowns = yes(value)?,
             "bursting" => self.burst = yes(value)?,
             "tendon_chance" => self.hang_chance = number(value, 0.0, 1.0)?,
             "ragdolls" => {

@@ -11,6 +11,7 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 
 ## What it does
 
+- **Vitals decide who dies.** See [below](#vitals).
 - **Wounds.** Skin, flesh, bone and organs, one voxel to a texel. Depth goes by the damage over the victim's full
   health. Blades cut, blunt blows bruise and break bones, arrows leave narrow holes, rounds go through and leave
   wider, blasts tear craters.
@@ -50,6 +51,11 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   writhe, weaker and weaker, by muscles that pull on the ragdoll and not by an animation. It takes most of a brain, joined
   to the body: shot through the head, headless or cut off from it, a body drops limp. Iron golems always do. A hard blow
   or a blast leaves no time to stand.
+- **Knocked down, and up again.** A mob that can't stay up falls alive. It reels first, lies, pushes itself up on its arms and
+  gets its feet under it. Sometimes its strength gives out half way and it tries again; sometimes it stands, sways, and is the mob
+  it was. Hit it while it lies and it dies there. The dying try too, and now and then stand for a moment.
+- **Slimes** are clear jelly around a core: hits tear holes in them, green goo runs out, and they fall into lumps. Magma cubes
+  bleed fire and break into glowing rock once dead.
 - **Consequences.** Lost legs slow you, and a player without legs crawls. Losing the main arm drops what it held and
   halves attack damage. Wounds close as health comes back.
 - **Two sets of options.** The server decides what happens. Each player decides what they see.
@@ -57,12 +63,12 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 | Full voxel bodies | |
 |---|---|
 | Players and like them | players (wide and slim), zombie, husk, drowned, zombified piglin, piglin, piglin brute, skeleton, stray, bogged, wither skeleton, enderman |
-| Others | spider, cave spider, villager, wandering trader, witch, pig, cow, mooshroom, sheep, chicken, creeper, iron golem |
+| Others | spider, cave spider, villager, wandering trader, witch, pig, cow, mooshroom, sheep, chicken, creeper, iron golem, slime |
 
 | Bodies once dead | |
 |---|---|
 | Animals | horse, donkey, mule, skeleton and zombie horse, llama, trader llama, camel, camel husk, goat, wolf, fox, cat, ocelot, rabbit, polar bear, panda, turtle, armadillo |
-| Monsters | hoglin, zoglin, zombie villager, frostbite, parched, pillager, vindicator, evoker, illusioner |
+| Monsters | hoglin, zoglin, zombie villager, frostbite, parched, pillager, vindicator, evoker, illusioner, magma cube |
 | Babies | of every creature in both tables, at half size |
 
 These bleed while they live, and their wounds, lost limbs and ragdoll show when they die. Their shapes are close to the
@@ -100,7 +106,7 @@ keeps the preset's value and is named in the console.
 | `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
 
 Not set by the preset: `double_detail` (`false`), `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
-`arm_loss_drops_item`, `mutilate_bodies`, `push_bodies`, `carry_bodies`, `burn_bodies`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
+`arm_loss_drops_item`, `mutilate_bodies`, `push_bodies`, `carry_bodies`, `burn_bodies`, `vitals`, `knockdowns`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
 
 ## Each player's looks
 
@@ -133,6 +139,33 @@ most 1024 block sides), switches for **spurting arteries** and for **footprints 
 most block sides is reached), and the two most-numbers above. **Chunks, brains and guts** have an amount, a switch for guts
 and the seconds they stay. **Dying bodies struggle** switches that off in worlds you host. **Blood on skin and weapons** is a switch. **Sounds of wounds** sets how loud flesh and bone are. Blood is seen twice as far as
 bodies are drawn.
+
+## Vitals
+
+Every mob has them. Look at one within 20 blocks and the panel shows them; **U** switches it off and on.
+
+| | |
+|---|---|
+| Blood, Blood Loss | By the creature's size: five litres in a villager. It loses more the more is torn open, most from lost limbs and organs, and small wounds clot. The loss is for each second |
+| Heart Rate | Fast in small creatures. It races with fear, pain and lost blood, and fails when too little is left |
+| Brain, Spine, Heart, Organ Condition | Read off the voxels that are left. Bruised ones count half |
+| Pain, Panic | Rise with hits and ebb. Seeing others hurt frightens |
+| Mood | Calm, happy (tame or young), worried, scared, panicked, angry (it hunts), hurting, sad or PTSD (it saw others die), unconscious. The undead are hungry, skeletons and golems mindless |
+
+For mobs of the two tables below, except slimes and golems, **weapons no longer kill by health**:
+
+- A destroyed brain or heart, or too little blood, kills, however much health there was. So does bleeding, later.
+- A weapon that takes the last of their health knocks them down. What their wounds are decides whether they get up.
+- Limbs cost less health than the trunk. On zombies only brain, spine and being cut to pieces count: they need no blood.
+- One that lies dies after half as much harm again, or by itself after half a minute.
+- Pain and lost blood slow them.
+- Falls, fire, water, magic, cramming and the like kill as the game has it, so farms built on them work. Players keep their health.
+
+In tests that play such fights, a pistol needs about 3 rounds to a zombie's head and 7 to its chest, an iron sword 3 and 6.
+
+Mobs without a body of voxels have vitals by where they were hit, which change nothing yet.
+
+`vitals = false` in the world's rules is the game's own way, and `knockdowns = false` kills at once whom a weapon left no health.
 
 ## Resource packs with their own mob models
 
@@ -178,7 +211,9 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **Hit places.** The API gives none for damage. Vanilla projectiles are exact, players' blows follow their view, and
   mobs' blows, falls and blasts are aimed at a likely part. All are traced against the body standing at rest, so a hit
   on a swinging arm may land on the trunk.
-- **Living creatures don't ragdoll.** Only a player crawls; the API has no such pose for mobs, which are only slowed.
+- **On their feet, living creatures don't ragdoll.** They do once they are down. A player who doesn't draw a body that lies (too
+  many, too far, or ragdolls off) sees the mob stand still there. Who stands up again snaps into the game's own pose.
+- **Loose bodies** (horses and the others of the second table) that lost a limb don't get up: the game can't draw them without it.
 - **A lost arm** drops its item once. The API can't stop a player from selecting another.
 - **Pieces** don't collide with each other or with entities. `simple` has no joints, and doesn't pretend to.
 - **Armour** goes with a lost limb as a whole slot: losing one arm hides the chestplate.
@@ -190,8 +225,8 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **Blood on a held thing** tints all of it, and only swords, axes, other tools and maces. Creatures of the second table get none
   on their skin while they live.
 - **Voxel size 2** has no visible bone in limbs, and so no hanging limbs.
-- **Ragdolls** start from the standing pose, not the one the creature died in. Only the dead struggle: the living don't
-  stumble or clutch their wounds.
+- **Ragdolls** start from the standing pose, not the one the creature died or fell in.
+- **A wounded slime** is drawn by this mod, without the game's wobble.
 - **Bits and guts** are each player's own, like blood: two players don't see the same ones.
 - **Fire** on the living leaves no mark until they die, and a body chars evenly, not from where the fire is.
 - **Organs** are only colours and textures by place: losing one does no more than losing flesh.
@@ -201,7 +236,7 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 | | Across save and load |
 |---|---|
 | Wounds of the living | Kept with the creature or player |
-| Bodies, chunks, blood | Not kept |
+| Bodies, chunks, blood, vitals | Not kept. Who lay as the world was saved stands when it is loaded |
 
 A respawned player is whole.
 
@@ -254,6 +289,9 @@ cargo horizon-mod build
 | `soil.rs`, `client/soiling.rs` | Blood on bodies and in hands, and who gets it |
 | `rig.rs`, `client/rigs.rs` | Resource packs' models, and where a body's parts are in them |
 | `client/xray.rs` | The X-ray |
+| `vitals.rs`, `server/life.rs`, `client/panel.rs` | Vitals, who falls, rises and dies by them, and the panel |
+| `nerve.rs` | What muscles do: stagger, writhe, get up |
+| `client/jelly.rs` | Slimes |
 | `config.rs` | Both sets of options |
 
 MIT. Written from scratch: no code, asset or texture of another mod is in it.

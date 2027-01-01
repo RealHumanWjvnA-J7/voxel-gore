@@ -25,6 +25,7 @@ mod soil;
 mod stain;
 mod state;
 mod tread;
+mod vitals;
 mod voxel;
 
 use mod_api::*;
@@ -36,6 +37,7 @@ const ID: &str = "voxel_gore";
 const CARRY_KEY: &str = "carry";
 const XRAY_KEY: &str = "xray";
 const XRAY_NEXT_KEY: &str = "xray_next";
+const VITALS_KEY: &str = "vitals";
 
 #[derive(Default)]
 struct Mod {
@@ -43,10 +45,11 @@ struct Mod {
     client: Arc<client::Client>,
     strike: OnceLock<ToServer<Strike>>,
     carry: OnceLock<ToServer<Carry>>,
+    look: OnceLock<ToServer<vitals::Look>>,
     /// The key is held since the last tick.
     held: AtomicBool,
-    /// So are the X-ray's two.
-    sights: [AtomicBool; 2],
+    /// So are the X-ray's two and the panel's.
+    sights: [AtomicBool; 3],
 }
 
 impl Mod {
@@ -112,7 +115,7 @@ impl Hooks for Mod {
         let client = self.client.clone();
         let mut payloads = r.payload_handlers();
         // A player without the mod still joins; they see vanilla.
-        let mut view = payloads.registrar("5").optional();
+        let mut view = payloads.registrar("6").optional();
         let token = view.play_to_client_typed::<Splash>(
             PayloadId("voxel_gore:splash".into()),
             move |splash, cx| {
@@ -122,6 +125,22 @@ impl Hooks for Mod {
             },
         );
         let _ = server::SPLASH.set(token);
+        let client = self.client.clone();
+        let chart = view.play_to_client_typed::<vitals::Chart>(
+            PayloadId("voxel_gore:chart".into()),
+            move |chart, _| {
+                client.chart(chart);
+                Ok(())
+            },
+        );
+        let _ = server::CHART.set(chart);
+        let server = self.server.clone();
+        let look = view.play_to_server_typed::<vitals::Look>(PayloadId("voxel_gore:look".into()), move |look, cx| {
+            let player = cx.player().map_err(|e| format!("{e:?}"))?;
+            server.look(player.uuid(), look.id.max(0) as u32);
+            Ok(())
+        });
+        let _ = self.look.set(look);
         let server = self.server.clone();
         let strike = view.play_to_server_typed::<Strike>(
             PayloadId("voxel_gore:strike".into()),
@@ -147,7 +166,7 @@ impl Hooks for Mod {
                 .label("voxel_gore.key.carry")
                 .context(KeyConflictContext::InGame),
         );
-        for (key, default, label) in [(XRAY_KEY, "key.keyboard.b", "xray"), (XRAY_NEXT_KEY, "key.keyboard.k", "xray_next")] {
+        for (key, default, label) in [(XRAY_KEY, "key.keyboard.b", "xray"), (XRAY_NEXT_KEY, "key.keyboard.k", "xray_next"), (VITALS_KEY, "key.keyboard.u", "vitals")] {
             r.register_key_mapping(
                 KeyRegistration::new(key, default)
                     .label(&format!("voxel_gore.key.{label}"))
@@ -193,6 +212,11 @@ impl Hooks for Mod {
         event: &mut LivingDamagePostEvent<'_>,
     ) {
         self.server.hurt(level, event);
+    }
+    /// Last, so that what armour and other mods make of it is known.
+    #[listener(priority = i32::MIN)]
+    fn living_damage_pre(&self, level: &mut dyn LevelRandomHost, event: &mut LivingDamagePreEvent<'_>) {
+        self.server.softened(level, event);
     }
     /// Last, so a death another mod cancels is never heard.
     #[listener(priority = i32::MIN)]
@@ -246,15 +270,21 @@ impl Hooks for Mod {
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         self.client.tick(host);
         self.carry_key(host);
-        for (key, next) in [(XRAY_KEY, false), (XRAY_NEXT_KEY, true)] {
+        if let (Some(id), Some(look)) = (self.client.look(host), self.look.get()) {
+            // A server without this mod has nothing to tell.
+            let _ = look.send(host, &vitals::Look { id: id as i32 });
+        }
+        for (at, key) in [XRAY_KEY, XRAY_NEXT_KEY, VITALS_KEY].into_iter().enumerate() {
             let mut pressed = false;
             while host.consume_click(ID, key) {
                 pressed = true;
             }
-            let at = usize::from(next);
             let was = self.sights[at].swap(host.is_down(ID, key), Ordering::Relaxed);
             if pressed && !was {
-                self.client.xray(next);
+                match at {
+                    2 => self.client.panel_key(),
+                    at => self.client.xray(at == 1),
+                }
             }
         }
     }
@@ -354,6 +384,9 @@ impl Hooks for Mod {
             return Flow::Cancel;
         }
         Flow::Continue
+    }
+    fn render_gui_post(&self, _: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        self.client.panel(event.draw);
     }
     fn render_worn_equipment(&self, host: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>) {
         self.client.worn(host, event.entity, event.equipment);

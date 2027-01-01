@@ -34,6 +34,8 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+mod jelly;
+mod panel;
 mod rigs;
 mod soiling;
 mod xray;
@@ -137,6 +139,8 @@ struct Lying {
     age: u32,
     texture: String,
     meshes: Option<Vec<Vec<Batch>>>,
+    /// A slime's pieces as quads, for its clear jelly.
+    jelly: Vec<Vec<Quad>>,
     /// The blood on its skin, and that on each piece ready to draw.
     soil: Option<Soil>,
     films: Vec<Vec<(u32, ModelPart)>>,
@@ -158,6 +162,8 @@ struct Lying {
     arteries: Vec<Artery>,
     /// Where each piece last left its mark as it slid.
     trail: Vec<V3>,
+    /// Its owner isn't dead: it lies, and may get up.
+    living: bool,
     /// How charred it is, 255 at most, and the ticks it still smokes.
     burnt: u8,
     smokes: u32,
@@ -173,6 +179,9 @@ struct Scene {
     reshaped: HashMap<usize, bool>,
     blood: Blood,
     treads: Treads,
+    panel: panel::Panel,
+    /// A slime's eyes and mouth, and where they are.
+    eyes: Option<Arc<jelly::Eyes>>,
     /// The models the species are drawn with, those wanted, and those told to be unreadable.
     rigs: HashMap<usize, Arc<Vec<Rig>>>,
     wish: Vec<usize>,
@@ -210,6 +219,7 @@ struct Scene {
 struct Tools {
     sheet: Option<RenderPipelineRef>,
     models: Option<[ModelRef; 5]>,
+    jelly: Option<mod_api::RenderTypeRef>,
 }
 
 #[derive(Default)]
@@ -237,6 +247,7 @@ impl Client {
         let tools = Tools {
             sheet: id("voxel_gore:stain").and_then(|p| assets.render_pipeline(&p).ok()),
             models: models.try_into().ok(),
+            jelly: None,
         };
         if tools.sheet.is_none() || tools.models.is_none() {
             crate::note("blood is drawn the slow way: the game didn't take its shader or models");
@@ -251,7 +262,9 @@ impl Client {
         s.skins.clear();
         s.wardrobe.clear();
         s.reshaped.clear();
+        s.panel.forget_words();
         s.rigs.clear();
+        s.eyes = None;
         s.live.clear();
         s.told.clear();
         s.lying.values_mut().for_each(|l| l.meshes = None);
@@ -266,7 +279,10 @@ impl Client {
         let mut s = self.scene();
         let (skins, looks, tools) = (std::mem::take(&mut s.skins), s.looks, s.tools);
         let (rigs, xray) = (std::mem::take(&mut s.rigs), s.xray);
+        let mut panel = panel::Panel::default();
+        panel.off = s.panel.off;
         *s = Scene {
+            panel,
             skins,
             rigs,
             xray,
@@ -284,10 +300,33 @@ impl Client {
     pub fn left(&self, id: u32) {
         let mut s = self.scene();
         s.wounds.remove(&id);
-        s.lying.remove(&id);
+        if let Some(l) = s.lying.remove(&id)
+            && l.living
+            && let Some(mut soil) = l.soil
+        {
+            // It stood up: the blood on it goes on with it.
+            soil.stale = true;
+            s.soiled.insert(l.remains.victim, (l.remains.layout.species, soil));
+        }
         s.live.remove(&id);
         s.soiled.remove(&id);
         s.grime.retain(|k, _| k.0 != id);
+    }
+    /// The server told of somebody's vitals.
+    pub fn chart(&self, chart: crate::vitals::Chart) {
+        self.scene().panel.told(chart);
+    }
+    /// The key of the panel of vitals.
+    pub fn panel_key(&self) {
+        let mut s = self.scene();
+        s.panel.off = !s.panel.off;
+    }
+    /// Whom the server is to be asked about now.
+    pub fn look(&self, host: &dyn ClientHost) -> Option<u32> {
+        self.scene().look(host)
+    }
+    pub fn panel(&self, draw: &mut dyn mod_api::DrawContext) {
+        self.scene().panel.draw(draw);
     }
     /// The X-ray key, or the one that picks what it shows.
     pub fn xray(&self, next: bool) {
@@ -325,6 +364,7 @@ impl Client {
                     (*p, *q) = (mul(*p, DRIFTS), Quat::IDENTITY.lerp(*q, DRIFTS));
                 }
             }
+            s.jelly_ready(host);
             for species in std::mem::take(&mut s.wish) {
                 s.rigs_of(host, species);
             }
@@ -596,11 +636,9 @@ impl Client {
     ) -> bool {
         let mut s = self.scene();
         let Some(looks) = s.looks else { return false };
-        if e.death_time > 0 {
-            let lies = |l: &Lying| l.shown && l.remains.victim == e.id;
-            if s.lying.values().any(lies) {
-                return true;
-            }
+        let lies = |l: &Lying| l.shown && l.remains.victim == e.id && (l.living || e.death_time > 0);
+        if s.lying.values().any(lies) {
+            return true;
         }
         if s.xrayed(host, e) {
             let Some(species) = species_index(e.kind) else { return false };
@@ -620,6 +658,9 @@ impl Client {
             s.insides_first(&frame, species, covered, draw);
             // Clothes can't be made clear: then the insides stand alone.
             return covered;
+        }
+        if s.jelly_lives(host, e, draw) {
+            return true;
         }
         if let Some(w) = s.wounds.get(&e.id).filter(|w| w.shown && !e.baby && s.fits(e.id, w)) {
             for name in &w.hides {
@@ -823,6 +864,12 @@ impl Client {
                 draw.pop();
                 continue;
             }
+            if let Some(quads) = l.jelly.get(i) {
+                let keep = l.remains.parts.pieces.get(i).map(|f| &f.keep);
+                s.jelly(draw, quads, mesh, l.remains.layout, |v| keep.is_some_and(|k| k.get(v)), &look);
+                draw.pop();
+                continue;
+            }
             batches(draw, mesh, &look);
             if let Some(films) = l.films.get(i) {
                 films_of(draw, films, aged.cloth());
@@ -959,6 +1006,10 @@ fn inside(tissue: Tissue, paint: Paint) -> u32 {
         (Tissue::Plant, _) => 0x4E_8A36,
         (Tissue::Ender, Paint::Bone) => 0xCF_B8DC,
         (Tissue::Ender, _) => 0x4A_1C63,
+        (Tissue::Slime, Paint::Organ) => 0x3C_7C2A,
+        (Tissue::Slime, _) => 0x86_C86A,
+        (Tissue::Magma, Paint::Organ) => 0xFF_B838,
+        (Tissue::Magma, _) => 0xC0_4410,
         (Tissue::Insect, Paint::Bone) => 0x4A_3B30,
         (Tissue::Insect, Paint::Organ) => 0x8E_8A3C,
         (Tissue::Insect, _) => 0x77_6A32,
@@ -1020,6 +1071,8 @@ fn soft(tissue: Tissue) -> (u32, u32) {
         Tissue::Plant => (0x86_B05C, 0x6E_9A48),
         Tissue::Ender => (0xB6_8CD8, 0x8A_54AE),
         Tissue::Insect => (0xB8_B872, 0xA0_9A4C),
+        Tissue::Slime => (0x7C_C05E, 0x6A_B04E),
+        Tissue::Magma => (0xE0_6818, 0xD0_5810),
         _ => (0xDC_A7A4, 0xCB_8078),
     }
 }
@@ -1052,6 +1105,10 @@ fn place_scaled(draw: &mut dyn BlockEntityDrawContext, at: &Placed) {
     }
 }
 fn main_layer(species: usize, slim: bool) -> &'static str {
+    if SPECIES[species].tissue == Tissue::Slime {
+        // Its own model is the core; the jelly around it is a layer.
+        return "minecraft:slime#outer";
+    }
     if slim { "minecraft:player_slim#main" } else { SPECIES[species].layer }
 }
 /// A piece's own skin a hair outside itself, for what is painted over it.
@@ -1475,6 +1532,17 @@ impl Scene {
         if let Some(l) = self.lying.get_mut(&id)
             && l.sent != bytes
             && let Some(remains) = Remains::decode(&bytes)
+            && remains.parts == l.remains.parts
+        {
+            // Only what moves it changed: it got weaker, or died.
+            l.remains.life = remains.life;
+            let lived = if remains.life.living { l.doll.lived } else { 0 };
+            l.doll.enliven(l.remains.nerves(&l.doll), lived);
+            l.sent.clone_from(&bytes);
+        }
+        if let Some(l) = self.lying.get_mut(&id)
+            && l.sent != bytes
+            && let Some(remains) = Remains::decode(&bytes)
         {
             // It was cut. Its poses follow below, in the key frame sent with it.
             l.doll = Ragdoll::new(remains.layout, &remains.parts, &remains.stand);
@@ -1510,6 +1578,7 @@ impl Scene {
                 age: 0,
                 texture: String::new(),
                 meshes: None,
+                jelly: Vec::new(),
                 soil,
                 films: Vec::new(),
                 inner: None,
@@ -1523,6 +1592,7 @@ impl Scene {
                 pressure: 0.0,
                 arteries: Vec::new(),
                 trail: Vec::new(),
+                living: false,
                 burnt: 0,
                 smokes: 0,
                 shown: false,
@@ -1539,6 +1609,11 @@ impl Scene {
         if !l.doll.restore(&m.pieces) {
             return;
         }
+        if l.living && !m.living {
+            // It died: its last struggle is counted from here.
+            l.doll.lived = m.lived;
+        }
+        l.living = m.living;
         l.doll.lived = l.doll.lived.max(m.lived);
         l.held = m.held.map(|h| h.0);
         if m.burnt > l.burnt {
@@ -1589,6 +1664,10 @@ impl Scene {
             if let Some(own) = &model.texture {
                 texture.clone_from(own);
             }
+        }
+        if SPECIES[species].tissue == Tissue::Magma {
+            // Its shell is made of slices that no cube's skin fits.
+            skin = None;
         }
         let now = self.now;
         let Some(l) = self.lying.get_mut(&id) else {
@@ -1647,6 +1726,7 @@ impl Scene {
             l.films = l.remains.parts.pieces.iter().map(film).collect();
         }
         l.meshes = Some(meshes.iter().map(|q| ready(q)).collect());
+        l.jelly = if layout.tissue == Tissue::Slime { meshes.clone() } else { Vec::new() };
         l.texture = texture;
         // Halves of a trunk that came apart hang together by the guts a while.
         let torn = l.torn();
@@ -1740,7 +1820,8 @@ impl Scene {
             }
             l.arteries.retain(|a| !a.dry());
             // What the heart no longer pushes out, its own weight does, from the lowest wound.
-            if l.phase == Phase::Settled && l.owed > 0.5 && looks.pools {
+            let bleeds = l.phase == Phase::Settled || l.living && l.age > 60 && !l.mouths.is_empty();
+            if bleeds && l.owed > 0.5 && looks.pools {
                 let low = l
                     .mouths
                     .iter()
@@ -1751,7 +1832,8 @@ impl Scene {
                     .chain(l.doll.bodies.first().map(|b| b.pose.p))
                     .min_by(|a, b| a[1].total_cmp(&b[1]));
                 if let Some(at) = low {
-                    let out = (l.owed * SEEPS).max(0.4).min(l.owed);
+                    let slow = if l.living { 0.35 } else { 1.0 };
+                    let out = (l.owed * SEEPS * slow).max(0.4 * slow).min(l.owed);
                     l.owed -= out;
                     seeps.push((add(l.remains.origin, at), out, looks.color(tissue)));
                 }
@@ -2657,10 +2739,12 @@ mod tests {
             owed: 0.0,
             full: 0.0,
             arteries: Vec::new(),
+            jelly: Vec::new(),
             soil: None,
             films: Vec::new(),
             inner: None,
             trail: Vec::new(),
+            living: false,
             burnt: 0,
             smokes: 0,
             mouths: Vec::new(),
@@ -2956,10 +3040,12 @@ mod tests {
             owed: 0.0,
             full: 0.0,
             arteries: Vec::new(),
+            jelly: Vec::new(),
             soil: None,
             films: Vec::new(),
             inner: None,
             trail: Vec::new(),
+            living: false,
             burnt: 0,
             smokes: 0,
             pressure: 0.0,

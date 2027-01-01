@@ -90,6 +90,18 @@ Set the same preset in the rules file and the settings page. In each cell, check
       with the animation, eyes stay unless they are hit, no part is there twice or missing, and nothing flickers. Cut an arm
       off. Kill each: the body looks like the living one. Switch the pack off and on in mid-game.
 
+- [ ] Look at a cow, a zombie, a skeleton, a slime, a bat and a player: the panel names each, with numbers that make sense. Hit the
+      cow: loss, pulse, pain and panic rise, then ebb. Kill one cow beside others: they are scared, then sad. U hides the panel.
+- [ ] Shoot zombies in the head, the chest and the legs: few, more, and most rounds. Cut a villager's arm off and leave it: it bleeds,
+      weakens, falls and dies. Loot and experience drop, and the killer is the player.
+- [ ] Take a zombie's, a pig's and a creeper's health with a sword: it falls, lies where its body is, and tries to get up. Some stand,
+      turn on you and can be fought again; note how many, and whether one is ever left standing still, or two of it are seen.
+- [ ] Hit one that lies, with a sword, a bow and a gun: it is cut where you aim and dies after a few. Save and load while one lies:
+      it stands and moves.
+- [ ] Falls, fire, drowning, a mob grinder and `/kill` kill at once, as ever. With `vitals = false` everything does.
+- [ ] Slimes of all three sizes: holes where they are hit, clear jelly with the core and eyes in it, lumps when dead, and the small
+      ones still come out. A magma cube when dead.
+
 - [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and
       wide as before. Turn it on and off in mid-game. Note the frame rate with ten bodies about.
 

@@ -54,6 +54,21 @@ pub struct Effort {
     pub drives: [Option<Drive>; DRIVES],
     /// The share of its weight the legs carry.
     pub lift: f64,
+    /// Where the trunk is pushed to by limbs that get it up.
+    pub guides: [Option<Guide>; 2],
+    /// What makes it reel while it is on its feet: a change of speed, blocks a second each second.
+    pub reel: V3,
+    /// It is up again and stays so.
+    pub stood: bool,
+}
+/// Brings piece `b` towards `to`, no faster than `most`.
+#[derive(Clone, Copy, Debug)]
+pub struct Guide {
+    pub b: usize,
+    pub to: V3,
+    pub most: f64,
+    /// How hard, 0 to 1.
+    pub pull: f64,
 }
 impl Effort {
     fn add(&mut self, d: Drive) {
@@ -71,6 +86,8 @@ pub struct Felt {
     pub v: V3,
     pub touches: bool,
     pub mass: f64,
+    /// Its lowest point.
+    pub low: f64,
 }
 
 /// What keeps a dying body moving, the same on both sides.
@@ -82,6 +99,22 @@ pub struct Life {
     /// Where the last blow struck, in the model's frame at rest, and how fast it threw the body.
     pub wound: Option<V3>,
     pub hard: f64,
+    /// It isn't dead: it lies, and may come round.
+    pub living: bool,
+    /// How likely each try to get up ends on its feet, 0 to 1.
+    pub rises: f64,
+}
+
+/// A try to get up.
+#[derive(Clone, Copy, Debug)]
+struct Try {
+    /// When it starts, in ticks, and how long the way up takes.
+    from: f64,
+    long: f64,
+    /// How far up its strength gives out. Past 1 it gets there.
+    fails: f64,
+    /// How long it then stays.
+    stays: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +135,11 @@ pub struct Nerves {
     crawler: bool,
     /// Where it was hit: the piece, and the place in its frame, in blocks.
     wound: Option<(usize, V3)>,
+    tries: Vec<Try>,
+    living: bool,
+    /// How high the middles of the chest and the hips are when it stands.
+    chest_high: f64,
+    hips_high: f64,
 }
 
 fn random(seed: u64, n: u64) -> f64 {
@@ -130,6 +168,44 @@ pub fn brain_left(layout: &Layout, parts: &Assembly) -> f64 {
         left += most.map(|f| f.keep.ones().filter(|&i| brain(i)).count()).max().unwrap_or(0);
     }
     if all == 0 { 0.0 } else { left as f64 / all as f64 }
+}
+
+/// When it tries to get up, and how each try ends. Both sides work out the same.
+fn tries(by: &Life, life: f64, stands: f64, legs: f64, whole: usize, brain: f64) -> Vec<Try> {
+    let mut out = Vec::new();
+    let seed = u64::from(by.seed);
+    // On no legs it doesn't think of it.
+    if whole == 0 || legs < 0.3 || whole > 2 && legs < 0.5 {
+        return out;
+    }
+    // On too few it only tries.
+    let able = if whole <= 2 { legs > 0.9 } else { legs > 0.7 };
+    let chance = match (able, by.living) {
+        (false, _) => 0.0,
+        (_, true) => by.rises,
+        // The dying do too, now and then, for a moment.
+        _ => 0.24 * brain,
+    };
+    let mut at = stands + 22.0 + 45.0 * random(seed, 60);
+    for n in 0..24 {
+        let dice = |k: u64| random(seed, 61 + n * 5 + k);
+        let long = 26.0 + 18.0 * dice(0);
+        if at + long > if by.living { life } else { life * 0.72 } {
+            break;
+        }
+        let up = dice(1) < chance;
+        let fails = if up { 2.0 } else { 0.2 + 0.72 * dice(2) };
+        let stays = match (up, by.living) {
+            (true, true) => 200.0,
+            _ => 10.0 + 34.0 * dice(3),
+        };
+        out.push(Try { from: at, long, fails, stays });
+        if up && by.living {
+            break;
+        }
+        at += long * fails.min(1.0) + if up { stays } else { 0.0 } + 26.0 + 60.0 * dice(4);
+    }
+    out
 }
 
 impl Nerves {
@@ -214,10 +290,17 @@ impl Nerves {
         // A shot brain, a lost leg or a hard blow leave less of it.
         let life = seconds * 20.0 * (0.55 + 0.75 * random(seed, 1)) * left;
         let up = if legs * 2 > whole && whole > 0 { 1.0 } else { 0.0 };
-        let stands = 20.0 * (0.35 + 1.5 * random(seed, 2)) * up * (1.0 - hard / 11.0).clamp(0.0, 1.0);
+        let life = if by.living { seconds * 20.0 } else { life };
+        let stands = 20.0 * (0.6 + 2.2 * random(seed, 2)) * up * (1.0 - hard / 11.0).clamp(0.0, 1.0);
+        let stands = stands.min(life * 0.45);
+        let high = |i: usize| ((24.0 - at(i)[1]) * texel).max(0.05);
         Some(Self {
+            tries: tries(by, life, stands, legs as f64 / whole.max(1) as f64, whole, left),
+            living: by.living,
+            chest_high: high(chest),
+            hips_high: high(hips),
             life: life as u32,
-            stands: stands.min(life * 0.45),
+            stands,
             seed,
             chest,
             hips,
@@ -230,6 +313,12 @@ impl Nerves {
         })
     }
 
+    /// The way the chest faces, level, by how its piece is turned.
+    pub fn facing(&self, turned: impl Fn(usize) -> Quat) -> Option<V3> {
+        let chest = turned(self.chest).then_local(self.model[self.chest]?);
+        let ahead = chest.rotate([0.0, 0.0, -1.0]);
+        Some(norm_or([ahead[0], 0.0, ahead[2]], [0.0, 0.0, 1.0]))
+    }
     /// Picks what the muscles do this tick, `t` ticks after death.
     pub fn plan(&self, t: u32, felt: &[Felt]) -> Effort {
         let mut e = Effort::default();
@@ -238,8 +327,9 @@ impl Nerves {
         }
         let (now, life) = (f64::from(t), f64::from(self.life));
         let time = now / 20.0;
-        // Strength: whole at first, gone at the end.
-        let vigor = smooth((life - now) / (life * 0.75));
+        // Strength: whole at first, gone at the end. One that isn't dying rests now and then.
+        let ebbs = if self.living { 0.55 + 0.25 * (time * 0.35 + random(self.seed, 9) * TAU).sin() } else { 1.0 };
+        let vigor = smooth((life - now) / (life * 0.75)) * ebbs;
         let turn = |i: usize| self.model[i].map(|m| felt[i].q.then_local(m));
         let (Some(chest), Some(hips)) = (turn(self.chest), turn(self.hips)) else {
             return e;
@@ -268,16 +358,67 @@ impl Nerves {
         // It stands as long as it has the will to, its feet are under it and it isn't past saving.
         let upright = if self.biped { up[1] } else { chest.rotate([0.0, -1.0, 0.0])[1] };
         let will = smooth((self.stands - now) / 8.0 + 0.5) * f64::from(u8::from(self.stands > 2.0));
-        let stand = if lies || upright < 0.45 { 0.0 } else { will };
+        // How far up it is on its way, past 1 once it stands again.
+        let rise = self.tries.iter().find_map(|t| {
+            let way = (now - t.from) / t.long;
+            let ends = if t.fails < 1.0 { t.fails } else { 1.0 + t.stays / t.long };
+            (0.0..ends).contains(&way).then_some((way, t))
+        });
+        let again = rise.filter(|r| r.0 >= 1.0 && upright > 0.45);
+        let will = if again.is_some() { 1.0 } else { will };
+        let rise = rise.filter(|_| again.is_none() && will < 0.3).map(|r| r.0);
+        let stand = if (lies || upright < 0.45) && again.is_none() || rise.is_some() { 0.0 } else { will };
         let on_feet = (planted / legs * 2.5).min(1.0);
         e.lift = stand * on_feet * (0.72 + 0.28 * upright);
-        let falls = !lies && stand < 0.35 && v[1] < -0.8;
+        let falls = !lies && stand < 0.35 && v[1] < -0.8 && rise.is_none();
+        let floor = {
+            let low = |touching: bool| {
+                let all = felt.iter().filter(|f| f.touches || !touching);
+                all.map(|f| f.low).fold(f64::INFINITY, f64::min)
+            };
+            let ground = low(true);
+            if ground.is_finite() { ground } else { low(false) }
+        };
+        if let Some(way) = rise.or(again.map(|_| 1.0)) {
+            // First the chest comes up over the arms, then the hips over the feet.
+            let (high_c, high_h) = (smooth(way * 1.3), smooth((way - 0.15) / 0.75));
+            let over = felt[self.hips].p;
+            let guide = |b: usize, high: f64, share: f64| {
+                let own = felt[b].p;
+                // On two legs the one stands on the other.
+                let aim = if self.biped { over } else { own };
+                let near = add(mul(own, 0.4), mul(aim, 0.6));
+                Guide { b, to: [near[0], floor + high * (0.18 + 0.82 * share), near[2]], most: 1.9, pull: 0.16 }
+            };
+            e.guides = [Some(guide(self.chest, self.chest_high, high_c)), Some(guide(self.hips, self.hips_high, high_h))];
+            if self.chest == self.hips {
+                e.guides[1] = None;
+            }
+            e.lift = 0.9;
+        }
+        if let Some((_, t)) = again {
+            let up_now = felt[self.hips].p[1] - floor > self.hips_high * 0.78;
+            e.stood = now > t.from + t.long + 10.0 && up_now && upright > 0.8;
+        }
+        if stand > 0.0 {
+            // Off balance one way, then another.
+            let much = if again.is_some() && self.living { 1.2 } else { 3.4 } * stand * on_feet;
+            let turn = |n: u64, rate: f64| ((time * rate + random(self.seed, n)) * TAU).sin();
+            e.reel = mul([turn(21, 0.43) + 0.5 * turn(22, 1.1), 0.0, turn(23, 0.37) + 0.5 * turn(24, 0.9)], much);
+        }
 
         let wave = |l: &Limb, rate: f64| ((time * l.beat * rate + l.phase) * TAU).sin();
         let calm = |n: u64, rate: f64| ((time * rate + random(self.seed, n)) * TAU).sin();
 
         // The trunk: held up over the feet, or arched and rolled on the ground.
-        if stand > 0.0 {
+        if let Some(way) = rise {
+            let lean = mul(facing, if self.biped { 0.75 * (1.0 - smooth(way)) } else { 0.0 });
+            let to = norm_or(add([0.0, 1.0, 0.0], lean), [0.0, 1.0, 0.0]);
+            for (i, q) in [(self.hips, hips), (self.chest, chest)] {
+                let axis = felt[i].q.unrotate(q.rotate([0.0, -1.0, 0.0]));
+                e.add(Drive { a: None, b: i, axis, to, gain: 0.03, most: 0.03 });
+            }
+        } else if stand > 0.0 {
             let lean = mul(drift, -0.05);
             let sway = mul(left, 0.10 * calm(3, 0.6));
             let to = norm_or(add([0.0, 1.0, 0.0], add(lean, sway)), [0.0, 1.0, 0.0]);
@@ -307,7 +448,7 @@ impl Nerves {
         }
         // The neck: the head stays level while it stands, is drawn in as it falls, and lolls.
         let nape = turn(self.head).map(|q| q.rotate([0.0, -1.0, 0.0])).unwrap_or(up);
-        let to = if stand > 0.35 {
+        let to = if stand > 0.35 || rise.is_some() {
             norm_or(add([0.0, 1.0, 0.0], mul(facing, 0.15 + 0.2 * calm(5, 0.7))), up)
         } else if falls {
             let away = mul([0.0, 1.0, 0.0], 0.9);
@@ -354,6 +495,19 @@ impl Nerves {
                         let to = add(hang, mul(down, curl));
                         (to, add(mul(down, 1.2), mul(out, -1.1)), 0.03 * vigor)
                     }
+                }
+                Role::Leg(_) if rise.is_some() => {
+                    // Drawn in under it, and then pushed straight, one foot before the other.
+                    let way = rise.unwrap_or_default();
+                    let fold = 1.0 - smooth((way - 0.35) / 0.55);
+                    let first = if self.biped && l.side > 0.0 { 0.35 * (1.0 - way) } else { 0.0 };
+                    let to = add([0.0, -1.0, 0.0], mul(facing, 1.0 * fold + first));
+                    (to, mul(facing, -1.5 * fold), 0.03)
+                }
+                Role::Arm(_) if rise.is_some_and(|w| w < 0.6) => {
+                    // Hands to the ground.
+                    let to = add([0.0, -1.0, 0.0], add(mul(facing, 0.35), mul(out, 0.3)));
+                    (to, [0.0; 3], 0.03)
                 }
                 Role::Leg(_) if stand > 0.0 => {
                     // Steps under a body that drifts, one leg after the other.

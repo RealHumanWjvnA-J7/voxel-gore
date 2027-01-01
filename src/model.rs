@@ -40,6 +40,10 @@ pub enum Tissue {
     Insect,
     /// Golems: no soft layers, sparks of metal instead of blood.
     Metal,
+    /// Slimes: jelly around a core.
+    Slime,
+    /// The same of glowing rock.
+    Magma,
 }
 impl Tissue {
     /// The blood's own colour, or none to use the client's `blood_color`.
@@ -52,6 +56,8 @@ impl Tissue {
             Self::Ender => Some(0x7A_1FA8),
             Self::Insect => Some(0x7C_8A1E),
             Self::Metal => Some(0xB8_B4AC),
+            Self::Slime => Some(0x62_B848),
+            Self::Magma => Some(0xF0_7A1C),
         }
     }
     pub fn bleeds(self) -> bool {
@@ -756,6 +762,23 @@ macro_rules! species {
         }),+];
     };
 }
+body!(
+    JELLY,
+    Golem,
+    p("cube", Role::Torso, [0.0; 3], 0.0, &[b(-4.0, 16.0, -4.0, 8, 8, 8)]),
+);
+impl Species {
+    /// It comes in sizes, told by how wide it is.
+    pub fn sized(&self) -> bool {
+        matches!(self.tissue, Tissue::Slime | Tissue::Magma)
+    }
+    /// It lives and dies by its organs, and not by the game's health alone.
+    pub fn vital(&self) -> bool {
+        self.tissue != Tissue::Metal && !self.sized() && self.body.parts.iter().any(|p| p.role == Role::Head)
+    }
+}
+/// How wide a jelly of size 1 is, in blocks.
+pub const JELLY_WIDE: f64 = 0.52;
 species! {
     "player" "player" "entity/player/wide/steve" HUMANOID Flesh 0.9375 false;
     "zombie" "zombie" "entity/zombie/zombie" HUMANOID Rotten 1.0 false;
@@ -781,6 +804,8 @@ species! {
     "spider" "spider" "entity/spider/spider" SPIDER Insect 1.0 false;
     "cave_spider" "cave_spider" "entity/spider/cave_spider" SPIDER Insect 0.7 false;
     "iron_golem" "iron_golem" "entity/iron_golem/iron_golem" IRON_GOLEM Metal 1.0 false;
+    "slime" "slime" "entity/slime/slime" JELLY Slime 1.0 false;
+    "magma_cube" "magma_cube" "entity/slime/magmacube" JELLY Magma 1.0 true;
     "horse" "horse" "entity/horse/horse_brown" HORSE Flesh 1.1 true;
     "donkey" "donkey" "entity/horse/donkey" HORSE Flesh 0.87 true;
     "mule" "mule" "entity/horse/mule" HORSE Flesh 0.92 true;

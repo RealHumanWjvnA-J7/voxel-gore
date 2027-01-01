@@ -3,9 +3,9 @@
 //! What was the outside keeps the creature's own texture, by the corners of the model the game
 //! itself baked. What a wound opened shows what it is made of.
 use crate::math::{V3, add, cross, dot, sub};
-use crate::model::{BodyDef, Role, Tissue};
+use crate::model::{BodyDef, Tissue};
 use crate::rig::Cube;
-use crate::voxel::{Bits, Grid, Layout, Mat, halves};
+use crate::voxel::{Bits, Grid, Layout, Mat, Organ, halves};
 use mod_api::ModelPart;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,28 +256,18 @@ fn box_skin(faces: &[mod_api::ModelPolygon; 6], by: V3) -> Option<BoxSkin> {
     Some(skin)
 }
 
-/// Which organ the voxel at `c` belongs to, by where it lies: the brain in the head; in the chest
-/// the heart between the lungs; below them the liver on the right and the rest guts. What has no
-/// such insides has one mass of them.
+/// What an organ is painted as. A body without organs of its own has one mass of them.
 fn organ(layout: &Layout, part: usize, g: &Grid, c: [usize; 3]) -> Paint {
     if !matches!(layout.tissue, Tissue::Flesh | Tissue::Rotten) {
         return Paint::Organ;
     }
-    match layout.parts[part].def.role {
-        Role::Head => Paint::Brain,
-        Role::Torso => {
-            // The neck's end is at low y, also in a quadruped's lying body, and its right at low x.
-            let down = (c[1] as f64 + 0.5) / g.n[1] as f64;
-            let side = (c[0] as f64 + 0.5) / g.n[0] as f64 - 0.5;
-            match down {
-                d if d < 0.2 => Paint::Lung,
-                d if d < 0.42 && (-0.05..0.2).contains(&side) => Paint::Heart,
-                d if d < 0.55 => Paint::Lung,
-                d if d < 0.7 && side < 0.05 => Paint::Liver,
-                _ => Paint::Gut,
-            }
-        }
-        _ => Paint::Organ,
+    match crate::voxel::organ(layout.parts[part].def.role, g, c) {
+        Organ::Brain => Paint::Brain,
+        Organ::Heart => Paint::Heart,
+        Organ::Lung => Paint::Lung,
+        Organ::Liver => Paint::Liver,
+        Organ::Gut => Paint::Gut,
+        Organ::Other => Paint::Organ,
     }
 }
 

@@ -55,6 +55,17 @@ player who carries one draws a point of it to their hand. The server decides bot
 - No layer of the game's own that a villager or a sheep wears can be hidden or tinted.
 - The thing in the first-person hand can't be tinted. `render_hand` can leave it out, and `item_tinted` draws it again.
 
+## Who dies
+
+- `living_damage_pre` comes after armour and lets a hit's damage be lowered, so that a weapon leaves a sliver of health.
+  The mob can't be written inside its hit: the body is carved at the tick's end, and `hurt` with a great amount from the
+  same attacker kills then, with loot and credit.
+- `MobRef::set_ai_paused` rests a mob's mind while it can still be hit and pushed. It is saved with the mob, so it is taken off as
+  a mob joins the level.
+- A slime's jelly is a layer of the game's own that can't be hidden: a wounded one is drawn whole in `render_living_pre`, and
+  that is cancelled. `textured_quad` with `entity_translucent` draws clear faces, sorted, from a texture made at run time.
+- The SDK's test host has no mobs, health or AI, so the way from a hit to a body that stands up again is tested in parts only.
+
 ## Blood and bits
 
 - A view takes 4096 world quads from all mods together. 0.4.0 drew each patch of one colour as a quad of its own, so a big

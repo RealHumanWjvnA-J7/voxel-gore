@@ -36,7 +36,6 @@ impl Bits {
     pub fn new(len: usize) -> Self {
         Self(vec![0; len.div_ceil(64)])
     }
-    #[cfg(test)]
     pub fn full(len: usize) -> Self {
         let mut bits = Self::new(len);
         for i in 0..len {
@@ -240,6 +239,48 @@ pub struct Layout {
     pub vs: u8,
     pub tissue: Tissue,
     pub parts: Vec<PartLayout>,
+    anatomy: OnceLock<crate::vitals::Anatomy>,
+}
+
+/// What the soft inside of a body is at some place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Organ {
+    Brain,
+    Heart,
+    Lung,
+    Liver,
+    Gut,
+    /// One mass of them.
+    Other,
+}
+/// Which organ the voxel at `c` belongs to, by where it lies: the brain in the head; in the chest
+/// the heart between the lungs; below them the liver on the right and the rest guts.
+pub fn organ(role: Role, g: &Grid, c: [usize; 3]) -> Organ {
+    match role {
+        Role::Head => Organ::Brain,
+        Role::Torso => {
+            // The neck's end is at low y, also in a quadruped's lying body, and its right at low x.
+            let down = (c[1] as f64 + 0.5) / g.n[1] as f64;
+            let side = (c[0] as f64 + 0.5) / g.n[0] as f64 - 0.5;
+            match down {
+                d if d < 0.2 => Organ::Lung,
+                d if d < 0.42 && (-0.05..0.2).contains(&side) => Organ::Heart,
+                d if d < 0.55 => Organ::Lung,
+                d if d < 0.7 && side < 0.05 => Organ::Liver,
+                _ => Organ::Gut,
+            }
+        }
+        _ => Organ::Other,
+    }
+}
+/// Whether the voxel at `c` of a trunk is of its spine, which runs along the back.
+pub fn is_spine(g: &Grid, c: [usize; 3], vs: u8) -> bool {
+    let at = g.centre(c, vs);
+    let thick = texels(vs).max(1.0);
+    let off = (at[0] - f64::from(g.def.min[0]) - f64::from(g.def.size[0]) * 0.5).abs();
+    // The back is at the box's high z, also in a quadruped's lying body.
+    let back = f64::from(g.def.min[2]) + f64::from(g.def.size[2]) - at[2];
+    off <= 1.0 && (thick..2.0 * thick).contains(&back)
 }
 
 impl Layout {
@@ -267,7 +308,12 @@ impl Layout {
             vs,
             tissue: s.tissue,
             parts: parts.collect(),
+            anatomy: OnceLock::new(),
         }
+    }
+    /// Where its vital voxels are.
+    pub fn anatomy(&self) -> &crate::vitals::Anatomy {
+        self.anatomy.get_or_init(|| crate::vitals::Anatomy::of(self))
     }
     #[cfg(test)]
     pub fn voxels(&self) -> usize {
@@ -340,10 +386,12 @@ fn material(def: &PartDef, g: &Grid, c: [usize; 3], tissue: Tissue, vs: u8) -> M
     match def.role {
         Role::Head if depth < 1.0 + thick => Mat::Bone,
         Role::Head => Mat::Organ,
+        // A jelly has a core, and no bones.
+        Role::Torso if matches!(tissue, Tissue::Slime | Tissue::Magma) => {
+            if off.iter().all(|o| *o < 2.0) { Mat::Organ } else { Mat::Flesh }
+        }
         Role::Torso => {
-            // The back is at the box's high z, also in a quadruped's lying body.
-            let back = f64::from(g.def.min[2]) + f64::from(g.def.size[2]) - at[2];
-            let spine = off[0] <= 1.0 && (thick..2.0 * thick).contains(&back);
+            let spine = is_spine(g, c, vs);
             let rib_cage = c[1] * 5 < g.n[1] * 3;
             let row = if vs == 0 { c[1] / 2 } else { c[1] };
             let rib = rib_cage && row % 2 == 1 && depth < 1.0 + thick;

@@ -108,6 +108,11 @@ const PACKED: &str = "cem#";
 /// How far from where the game has it a bone may be read.
 const SAME: f64 = 0.02;
 
+impl Bone {
+    pub fn cubes(&self) -> &[Cube] {
+        &self.boxes
+    }
+}
 impl Model {
     /// The game's own model.
     pub fn vanilla(tree: &ModelPart) -> Self {

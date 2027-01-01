@@ -194,6 +194,10 @@ impl Body {
         let local = std::array::from_fn(|i| local[i] * self.inv_inertia[i]);
         self.pose.q = self.pose.q.nudged(self.pose.q.rotate(local));
     }
+    /// Its lowest point.
+    pub fn low(&self) -> f64 {
+        (0..8).map(|i| self.pose.apply(self.corner(i))[1]).fold(f64::INFINITY, f64::min)
+    }
     fn corner(&self, i: usize) -> V3 {
         std::array::from_fn(|a| {
             if i >> a & 1 == 1 {
@@ -259,6 +263,8 @@ pub struct Ragdoll {
     /// How much of its weight water carries: more than 1 floats.
     pub float: f64,
     pub hold: Option<Hold>,
+    /// It got up in the last tick, and stays up.
+    pub stood: bool,
 }
 
 /// Where a body stood as it died: its model frame in the world, positions from the entity's own.
@@ -373,6 +379,7 @@ impl Ragdoll {
             limp: 0,
             float: 1.05,
             hold: None,
+            stood: false,
         }
     }
 
@@ -390,6 +397,10 @@ impl Ragdoll {
     ) -> Option<Nerves> {
         let coms: Vec<V3> = self.bodies.iter().map(|b| b.com).collect();
         Nerves::new(layout, parts, &coms, scale / 16.0, life)
+    }
+    /// The way its chest faces, level.
+    pub fn facing(&self) -> V3 {
+        self.nerves.as_ref().and_then(|n| n.facing(|i| self.bodies[i].pose.q)).unwrap_or([0.0, 0.0, 1.0])
     }
     pub fn alive(&self) -> bool {
         self.nerves.as_ref().is_some_and(|n| self.lived < n.life)
@@ -547,12 +558,16 @@ impl Ragdoll {
                     v: b.vel,
                     touches: *t,
                     mass: 1.0 / b.inv_mass,
+                    low: b.low(),
                 });
                 let felt: Vec<Felt> = felt.collect();
                 nerves.plan(self.lived, &felt)
             }
             _ => Effort::default(),
         };
+        // Nobody gets up in someone's hands.
+        let effort = if self.hold.is_some() { Effort { guides: [None; 2], lift: 0.0, ..effort } } else { effort };
+        self.stood = effort.stood && self.hold.is_none();
         if self.hold.is_some() {
             (self.limp, self.still) = (0, 0);
         }
@@ -615,6 +630,11 @@ impl Ragdoll {
                 } else {
                     (0.15 + soothe * 0.5, 0.8 + soothe)
                 };
+                for g in effort.guides.iter().flatten().filter(|g| g.b == i && !water) {
+                    let want = limit(mul(sub(g.to, b.pose.p), 7.0), g.most);
+                    b.vel = add(b.vel, mul(sub(want, b.vel), g.pull));
+                }
+                b.vel = add(b.vel, mul(effort.reel, h));
                 b.vel = limit(mul(b.vel, (1.0 - drag * h).max(0.0)), MAX_SPEED);
                 b.spin = limit(mul(b.spin, (1.0 - spin_drag * h).max(0.0)), MAX_SPIN);
                 b.pose.p = add(b.pose.p, mul(b.vel, h));
@@ -976,13 +996,13 @@ mod tests {
             assert!(top < 6.0, "{} flew to {top}", s.kind);
         }
     }
-    const LONG: Life = Life { seconds: 5.0, seed: 1, wound: None, hard: 0.0 };
+    const LONG: Life = Life { seconds: 5.0, seed: 1, wound: None, hard: 0.0, living: false, rises: 0.0 };
     fn dying(kind: &str, seconds: f64, seed: u32, push: V3) -> Ragdoll {
         let (l, b) = body(kind);
         let scale = crate::model::SPECIES[l.species].scale;
         let parts = assemble(l, &b, true);
         let mut r = Ragdoll::new(l, &parts, &Stand { scale, ..STAND });
-        let life = Life { seconds, seed, wound: Some([1.0, 6.0, -2.0]), hard: len(push) };
+        let life = Life { seconds, seed, wound: Some([1.0, 6.0, -2.0]), hard: len(push), ..Life::default() };
         r.enliven(r.nerves_of(l, &parts, scale, &life), 0);
         r.strike([0.0, 1.0 * scale, 0.0], push, 0.0);
         r
@@ -1005,6 +1025,75 @@ mod tests {
             }
         }
         assert!(alive >= 7 && limp == 0, "{alive} and {limp} of 12 were up");
+    }
+    /// A living one that is knocked down and has it in it to get up at its first try.
+    fn downed(kind: &str, seed: u32, rises: f64) -> Ragdoll {
+        let (l, b) = body(kind);
+        let scale = crate::model::SPECIES[l.species].scale;
+        let parts = assemble(l, &b, true);
+        let mut r = Ragdoll::new(l, &parts, &Stand { scale, ..STAND });
+        let life = Life { seconds: 30.0, seed, hard: 8.0, living: true, rises, ..Life::default() };
+        r.enliven(r.nerves_of(l, &parts, scale, &life), 0);
+        r.strike([0.0, 1.0 * scale, 0.0], [0.5, 0.5, -5.0], 0.0);
+        r
+    }
+    #[test]
+    fn who_is_knocked_down_gets_up_again_when_it_can() {
+        let solids = floor();
+        let mut told = String::new();
+        let mut bad = 0;
+        for kind in ["zombie", "player", "skeleton", "villager", "enderman", "pig", "cow", "sheep", "creeper", "chicken", "horse", "wolf", "spider"] {
+            let (mut up, mut fell, mut ticks, mut worst) = (0, 0, 0, 0.0_f64);
+            for seed in 0..6 {
+                let mut r = downed(&format!("minecraft:{kind}"), seed, 1.0);
+                let mut lay = false;
+                for _ in 0..400 {
+                    r.tick(&solids, |_| false);
+                    worst = worst.max(r.gap());
+                    let low = r.bodies[0].pose.p[1];
+                    lay |= r.ticks > 15 && r.feet[0] && low < 0.6;
+                    if r.stood {
+                        break;
+                    }
+                }
+                fell += usize::from(lay);
+                up += usize::from(r.stood);
+                ticks += r.ticks;
+            }
+            bad += usize::from(up < 5);
+            told += &format!("{kind}: {up} of 6 up, {fell} lay first, after {} ticks, gap {worst:.3}\n", ticks / 6);
+        }
+        println!("{told}");
+        assert_eq!(bad, 0, "\n{told}");
+        // Who can't, tries, and stays down.
+        let ever = (0..10).any(|seed| {
+            let mut r = downed("minecraft:zombie", seed, 0.0);
+            (0..500).any(|_| {
+                r.tick(&solids, |_| false);
+                r.stood
+            })
+        });
+        assert!(!ever);
+    }
+    /// Writes bodies getting up to a file, to be looked at: each piece's box, every few ticks.
+    #[test]
+    fn film() {
+        let Some(file) = std::env::var_os("VOXEL_GORE_FILM") else { return };
+        let solids = floor();
+        let mut out = String::new();
+        for (row, (kind, seed, rises)) in [("minecraft:zombie", 3, 1.0), ("minecraft:zombie", 7, 0.0), ("minecraft:cow", 2, 1.0)].into_iter().enumerate() {
+            let mut r = downed(kind, seed, rises);
+            for _ in 0..170 {
+                if r.ticks.is_multiple_of(10) {
+                    for (i, b) in r.bodies.iter().enumerate() {
+                        let c: Vec<String> = (0..8).flat_map(|k| b.pose.apply(b.corner(k))).map(|v| format!("{v:.3}")).collect();
+                        out += &format!("{row} {} {i} {}\n", r.ticks / 10, c.join(" "));
+                    }
+                }
+                r.tick(&solids, |_| false);
+            }
+        }
+        std::fs::write(file, out).unwrap();
     }
     #[test]
     fn every_dying_body_holds_together_and_goes_nowhere_far() {

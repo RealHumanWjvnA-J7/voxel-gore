@@ -9,7 +9,7 @@ use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
 use crate::dress::{Worn, worn};
 use crate::math::{Rng, V3, add, finite, len, looking, mul, norm_or, sub};
-use crate::model::{Role, SPECIES, Tissue, category, species_index};
+use crate::model::{JELLY_WIDE, Role, SPECIES, Tissue, category, species_index};
 use crate::nerve::Life;
 use crate::ragdoll::{Assembly, Ragdoll, Stand, Walker, assemble};
 use crate::state::{
@@ -25,6 +25,8 @@ use mod_api::{
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+mod life;
+pub use life::CHART;
 pub static SPLASH: OnceLock<ToClient<Splash>> = OnceLock::new();
 
 /// The most hits and deaths kept for one tick's end. Past it they do their damage unmarked.
@@ -54,6 +56,8 @@ struct NotedHit {
     damage: f32,
     max_health: f32,
     impact: Option<Impact>,
+    /// It would have killed, and was kept from it: what it did to the body decides.
+    spared: bool,
 }
 struct NotedDeath {
     entity: u32,
@@ -107,11 +111,15 @@ struct Lying {
     shoved: bool,
     /// How charred it is, 255 at most.
     burnt: u8,
+    /// Whose body it is, as long as that one lives.
+    living: Option<life::Down>,
 }
 
 #[derive(Default)]
 struct World {
     tick: u64,
+    tracked: HashMap<u32, life::Tracked>,
+    seen_at: u64,
     wounded: HashMap<u32, Wounded>,
     lying: Vec<Lying>,
     waiting: Vec<NotedHit>,
@@ -134,6 +142,10 @@ struct Noted {
     fuse: Option<(V3, f64)>,
     /// Where a gun mod's round met whom.
     shot: HashMap<u32, Impact>,
+    /// What hits would have done that were kept from killing, by whom they hit.
+    spared: HashMap<u32, f32>,
+    /// Who wants to know of whose vitals.
+    looks: Vec<(u128, u32)>,
 }
 
 #[derive(Default)]
@@ -226,8 +238,28 @@ impl Server {
         }
     }
 
+    /// A hit is about to take health. One that would kill by itself is kept from it, where the
+    /// vitals are to decide.
+    pub fn softened(&self, level: &dyn LevelRandomHost, e: &mut mod_api::LivingDamagePreEvent<'_>) {
+        let Some(health) = level.hit().and_then(|h| h.victim()?.health()) else { return };
+        if let Some(raw) = life::soften(&self.config(), e, health) {
+            lock(&self.noted).spared.insert(e.entity.max(0) as u32, raw);
+        }
+    }
+    pub fn look(&self, player: u128, id: u32) {
+        let mut noted = lock(&self.noted);
+        if noted.looks.len() < QUEUE && !noted.looks.iter().any(|l| l.0 == player) {
+            noted.looks.push((player, id));
+        }
+    }
+
     pub fn hurt(&self, level: &mut dyn LevelRandomHost, e: &LivingDamagePostEvent<'_>) {
-        let damage = e.container.health_damage();
+        if life::doomed(e.entity) {
+            // This mod's own last word to one that its wounds killed.
+            return;
+        }
+        let raw = lock(&self.noted).spared.remove(&(e.entity.max(0) as u32));
+        let damage = raw.unwrap_or_else(|| e.container.health_damage());
         let HurtSource {
             damage_type,
             causing,
@@ -264,6 +296,7 @@ impl Server {
             damage,
             max_health,
             impact,
+            spared: raw.is_some(),
         });
     }
 
@@ -301,8 +334,13 @@ impl Server {
         hits.extend(noted.hits);
         world.hits(host, &config, hits, &noted.deaths);
         for death in noted.deaths {
+            if let Some(e) = host.entity(death.entity) {
+                world.mourned(host, e, &death.kind);
+            }
             world.death(host, &config, &death);
         }
+        // Those that gave no sign of a hit after all.
+        drop(noted.spared);
         if config.cut_bodies {
             world.strikes(host, &config, noted.strikes);
             world.rounds(host, &config, &noted.rounds);
@@ -314,6 +352,8 @@ impl Server {
             world.shove(host);
         }
         world.move_remains(host, &config);
+        world.watch(host, &config);
+        world.charts(host, noted.looks);
         if world.tick.is_multiple_of(HEAL_EVERY) {
             world.heal(host, &config);
         }
@@ -337,9 +377,14 @@ fn stand(host: &dyn ServerHost, e: EntityRef, species: usize) -> Stand {
         .and_then(|l| l.attribute_value(host, "minecraft:scale"))
         .unwrap_or(1.0);
     let grown = if baby(host, e) { 0.5 } else { 1.0 };
+    // A jelly's size shows in nothing but how wide it is.
+    let size = match SPECIES[species].sized() {
+        true => e.dimensions(host).map_or(1.0, |d| d[0]) / JELLY_WIDE / scale.max(0.06),
+        false => 1.0,
+    };
     Stand {
         yaw: f64::from(e.body_yaw(host).unwrap_or_default()),
-        scale: SPECIES[species].scale * scale.clamp(0.06, 16.0) * grown,
+        scale: SPECIES[species].scale * scale.clamp(0.06, 16.0) * grown * size,
         vel: mul(e.velocity(host).unwrap_or_default(), 20.0),
     }
 }
@@ -347,6 +392,11 @@ fn baby(host: &dyn ServerHost, e: EntityRef) -> bool {
     host.living(e).and_then(|l| l.baby(host)) == Some(true)
 }
 
+/// The parts of a body that are no limbs.
+fn layout_of_trunk(species: usize) -> impl Iterator<Item = usize> {
+    let parts = SPECIES[species].body.parts.iter().enumerate();
+    parts.filter(|(_, p)| p.role.vital()).map(|(i, _)| i)
+}
 /// Ratio from which a deadly fall bursts the body, and a blunt blow crushes what it meets.
 const BURSTS: f64 = 1.5;
 const CRUSHES: f64 = 0.8;
@@ -377,7 +427,7 @@ fn charred(damage_type: &str) -> u8 {
 /// What fire does nothing to.
 fn fireproof(species: usize) -> bool {
     let s = &SPECIES[species];
-    let nether = ["zombified_piglin", "wither_skeleton", "zoglin"];
+    let nether = ["zombified_piglin", "wither_skeleton", "zoglin", "magma_cube"];
     s.tissue == Tissue::Metal || nether.iter().any(|n| s.kind.trim_start_matches("minecraft:") == *n)
 }
 /// Ticks between two looks at whether a body burns, and how much it chars by then.
@@ -465,6 +515,10 @@ impl World {
     /// Starts to follow `id` if it has wounds saved.
     fn meet(&mut self, host: &mut dyn ServerHost, id: u32) {
         let Some(e) = host.entity(id) else { return };
+        // It was saved as it lay. Its body isn't kept: it stands, and has its mind again.
+        if self.down(id).is_none() && host.mob(e).and_then(|m| m.ai_paused(host)) == Some(true) {
+            life::wake(host, e);
+        }
         let Some(kind) = e.kind(host).map(|k| k.id(host)) else {
             return;
         };
@@ -509,8 +563,9 @@ impl World {
                 self.waiting.push(hit);
                 continue;
             }
-            if let Some(done) = self.hit(host, config, &hit, lethal, left) {
-                left = left.saturating_sub(done);
+            match self.hit(host, config, &hit, lethal || hit.spared, left) {
+                Some(done) => left = left.saturating_sub(done),
+                None => Self::unspared(host, &hit),
             }
         }
     }
@@ -556,6 +611,10 @@ impl World {
             return None;
         }
         let line = line(host, hit, feet, height, wound.class);
+        if let Some(i) = self.down(hit.entity) {
+            self.hit_down(host, config, i, hit, wound, line.from, line.dir, ratio);
+            return Some(0);
+        }
         let seed = self.tick.wrapping_mul(0x9E37_79B9)
             ^ u64::from(hit.entity) << 32
             ^ u64::from(hit.damage.to_bits());
@@ -582,6 +641,7 @@ impl World {
                 (splash.x, splash.y, splash.z) = (i.at[0], i.at[1], i.at[2]);
             }
             tell(host, level, &splash);
+            self.suffers_plain(host, e, hit, ratio);
             return None;
         };
         let stand = stand(host, e, species);
@@ -598,6 +658,11 @@ impl World {
                 blow: None,
             }
         });
+        let trunk = |s: &BodyState| -> usize {
+            let vital = layout_of_trunk(species);
+            vital.map(|i| s.parts[i].gone.count() + s.parts[i].hurt.count()).sum()
+        };
+        let before = trunk(&w.state);
         let outcome = w.carve(
             &stand,
             feet,
@@ -613,7 +678,9 @@ impl World {
         w.health = health.unwrap_or(0.0);
         let Some(outcome) = outcome else {
             tell(host, level, &splash);
-            return None;
+            let left = crate::vitals::Parts::of(w.layout, &w.state);
+            self.suffers(host, config, e, hit, ratio, 0.0, left, false);
+            return Some(0);
         };
         let at = add(feet, stand.place(outcome.at));
         (splash.x, splash.y, splash.z) = (at[0], at[1], at[2]);
@@ -633,9 +700,14 @@ impl World {
             level.play_sound(host, sound, at, SoundSource::Neutral, 0.8, 0.6);
         }
         let layout = w.layout;
+        // Neither the trunk nor the head was touched.
+        let limb = trunk(&w.state) == before;
+        let left = crate::vitals::Parts::of(layout, &w.state);
         for f in outcome.off {
             self.chunk(host, config, e, level, layout, f, stand, feet, push);
         }
+        let torn = outcome.removed as f64 / layout.fineness();
+        self.suffers(host, config, e, hit, ratio, torn, left, limb);
         // The budget counts voxels of a texel.
         Some((outcome.removed as f64 / layout.fineness()).ceil() as usize)
     }
@@ -674,7 +746,7 @@ impl World {
         let up = add(mul(push, 0.6), [0.0, 2.0, 0.0]);
         let burns = of.is_on_fire(host) == Some(true) && !fireproof(layout.species);
         let burnt = if burns && config.burn_bodies { 90 } else { 0 };
-        self.lay(host, config, level, remains, burnt, |d| {
+        let _ = self.lay(host, config, level, remains, burnt, None, |d| {
             d.strike(add(at, [0.05, 0.1, 0.0]), up, 0.0);
         });
     }
@@ -685,6 +757,10 @@ impl World {
             return;
         };
         let monster = hostile(host, e);
+        let burns = if config.burn_bodies { charred(&death.damage_type) } else { 0 };
+        if self.died_down(host, config, death.entity, burns) {
+            return;
+        }
         if config.ragdolls == Ragdolls::Off || !config.on(category(&death.kind, monster)) {
             return;
         }
@@ -736,6 +812,7 @@ impl World {
                 seed: death.entity ^ (self.tick as u32).rotate_left(16),
                 wound: blow.map(|(at, _)| stand.unplace(at)),
                 hard: blow.map_or(0.0, |(_, push)| len(push)),
+                ..Life::default()
             },
             worn: death.worn.clone(),
         };
@@ -745,7 +822,7 @@ impl World {
             true => charred(&death.damage_type).max(if burns { 90 } else { 0 }),
             false => 0,
         };
-        self.lay(host, config, level, remains, burnt, |d| match blow {
+        let _ = self.lay(host, config, level, remains, burnt, None, |d| match blow {
             Some((at, push)) => d.strike(at, push, if blast { 5.0 } else { 0.0 }),
             // Nothing struck it: it drops where it stands, a little off balance.
             None => d.strike([0.05, 1.0, 0.03], [0.3, 0.0, 0.4], 0.0),
@@ -753,6 +830,7 @@ impl World {
     }
 
     /// Puts remains into the level, in the oldest ones' place when there are too many.
+    #[allow(clippy::too_many_arguments)]
     fn lay(
         &mut self,
         host: &mut dyn ServerHost,
@@ -760,15 +838,19 @@ impl World {
         level: LevelRef,
         remains: Remains,
         burnt: u8,
+        living: Option<life::Down>,
         start: impl FnOnce(&mut Ragdoll),
-    ) {
+    ) -> Option<()> {
         if config.max_bodies == 0 || config.chunk_seconds == 0 {
-            return;
+            return None;
         }
         while self.lying.len() >= config.max_bodies {
             // Not one out of somebody's hands, while there is another.
-            let old = self.lying.iter().position(|l| l.held.is_none());
+            // Nor one that is still alive.
+            let free = |l: &Lying| l.held.is_none() && l.living.is_none();
+            let old = self.lying.iter().position(free);
             let old = self.lying.remove(old.unwrap_or(0));
+            old.let_up(host);
             old.entity.discard(host);
         }
         let mut doll = Ragdoll::new(remains.layout, &remains.parts, &remains.stand);
@@ -776,18 +858,16 @@ impl World {
         start(&mut doll);
         let at = remains.origin;
         let spawn = EntitySpawn::new(SpawnBody::General);
-        let Some(entity) = level.spawn_entity(host, REMAINS_KIND, at, &spawn) else {
-            return;
-        };
+        let entity = level.spawn_entity(host, REMAINS_KIND, at, &spawn)?;
         entity.set_saved(host, false);
         entity.set_render_bounding_box(host, Some([[-4.0; 3], [4.0; 3]]));
         let holder = Holder::Entity(entity.id());
-        let first = Motion { burnt, ..Motion::of(Phase::Moving, &doll) };
+        let first = Motion { burnt, living: living.is_some(), ..Motion::of(Phase::Moving, &doll) };
         let sent = REMAINS.set(host, holder, remains.encode()).is_ok()
             && MOTION.set(host, holder, first.encode()).is_ok();
         if !sent {
             entity.discard(host);
-            return;
+            return None;
         }
         self.lying.push(Lying {
             entity,
@@ -799,7 +879,9 @@ impl World {
             held: None,
             shoved: false,
             burnt,
+            living,
         });
+        Some(())
     }
 
     /// The body or chunk a line meets first, and where from its origin.
@@ -892,13 +974,23 @@ impl World {
         level: LevelRef,
         blow: &Blow,
         only: Option<u32>,
+        (how, by): (&str, Option<EntityRef>),
     ) -> bool {
         let first = self.first(level, blow.from, blow.dir, blow.reach, only);
         let Some((i, _)) = first else { return false };
+        if self.lying[i].living.as_ref().is_some_and(|d| d.hit_at == self.tick) {
+            // The mob itself was hit by the same thing: it is carved already.
+            return true;
+        }
         if !self.lying[i].cut(host, config, blow) {
             // Nothing is left of it.
             let gone = self.lying.remove(i);
             gone.entity.discard(host);
+            if let Some(d) = &gone.living {
+                life::kill(host, d.entity, "", by);
+            }
+        } else if self.lying[i].living.is_some() {
+            self.hurt_down(host, i, blow.ratio, how, by);
         }
         true
     }
@@ -945,7 +1037,7 @@ impl World {
                 seed: now.wrapping_mul(0x9E37_79B9) ^ uuid as u64,
                 dismember: config.dismember,
             };
-            if self.meet_lying(host, config, level, &blow, None) {
+            if self.meet_lying(host, config, level, &blow, None, ("minecraft:player_attack", Some(e))) {
                 self.struck.insert(uuid, now);
             }
         }
@@ -968,7 +1060,7 @@ impl World {
                 seed: self.tick.wrapping_mul(0x9E37_79B9) ^ n as u64,
                 dismember: config.dismember,
             };
-            self.meet_lying(host, config, level, &blow, None);
+            self.meet_lying(host, config, level, &blow, None, ("", None));
         }
     }
     /// Arrows fly through bodies: the game knows nothing of these.
@@ -1016,7 +1108,7 @@ impl World {
                 seed: self.tick ^ u64::from(pair.0) << 20,
                 dismember: config.dismember,
             };
-            if self.meet_lying(host, config, level, &blow, Some(pair.1)) {
+            if self.meet_lying(host, config, level, &blow, Some(pair.1), ("", None)) {
                 self.pierced.push_back(pair);
                 if self.pierced.len() > 64 {
                     self.pierced.pop_front();
@@ -1053,7 +1145,7 @@ impl World {
                     seed: self.tick ^ u64::from(id) << 24,
                     dismember: config.dismember,
                 };
-                self.meet_lying(host, config, level, &blow, Some(id));
+                self.meet_lying(host, config, level, &blow, Some(id), ("", None));
             }
         }
     }
@@ -1063,6 +1155,7 @@ impl World {
         self.lying.retain_mut(|l| {
             // Its chunk went, or something took it away.
             if l.entity.position(host).is_none() {
+                l.let_up(host);
                 return false;
             }
             l.age += 1;
@@ -1105,7 +1198,12 @@ impl World {
     }
 
     fn heal(&mut self, host: &mut dyn ServerHost, config: &Config) {
-        self.wounded.retain(|_, w| {
+        let down: Vec<u32> = self.lying.iter().filter_map(|l| Some(l.living.as_ref()?.entity.id())).collect();
+        let mut mended = Vec::new();
+        self.wounded.retain(|id, w| {
+            if down.contains(id) {
+                return true;
+            }
             let Some(living) = host.living(w.entity) else {
                 return false;
             };
@@ -1125,6 +1223,7 @@ impl World {
             };
             w.state.heal(w.layout, count, full && config.regrow_limbs);
             w.limbs(host, config.leg_loss, false);
+            mended.push((*id, crate::vitals::Parts::of(w.layout, &w.state), if full { 1.0 } else { share }));
             if w.state.unhurt() {
                 let at = holder(host, w.entity);
                 let _ = WOUNDS.remove(host, at);
@@ -1133,6 +1232,9 @@ impl World {
             w.save(host);
             true
         });
+        for (id, left, share) in mended {
+            self.mended(id, left, share);
+        }
     }
 }
 
@@ -1377,7 +1479,7 @@ impl Lying {
         true
     }
     fn tell(&self, host: &mut dyn ServerHost) {
-        let mut frame = Motion { burnt: self.burnt, ..Motion::of(self.phase, &self.doll) };
+        let mut frame = Motion { burnt: self.burnt, living: self.living.is_some(), ..Motion::of(self.phase, &self.doll) };
         if let (Some(e), Some(h)) = (self.held, self.doll.hold) {
             frame.held = Some((e.id(), h.piece as u8, h.at));
         }
@@ -1602,6 +1704,7 @@ mod tests {
                 damage: 5.0,
                 max_health: 20.0,
                 impact: None,
+                spared: false,
             });
         }
         for _ in 0..12 {
