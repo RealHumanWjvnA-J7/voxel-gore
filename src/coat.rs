@@ -10,6 +10,7 @@ pub fn coat(kind: &str, data: &Compound) -> Option<String> {
     };
     let number = |key: &str| match data.get(&key.into()) {
         Some(Tag::Int(n)) => usize::try_from(*n).ok(),
+        Some(Tag::Byte(n)) => usize::try_from(*n).ok(),
         _ => None,
     };
     // A data pack's own variant has a texture this can't know.
@@ -69,6 +70,31 @@ pub fn coat(kind: &str, data: &Compound) -> Option<String> {
             };
             format!("entity/rabbit/rabbit_{coat}")
         }
+        "frog" => match variant()?.as_str() {
+            v @ ("cold" | "warm") => format!("entity/frog/frog_{v}"),
+            _ => return None,
+        },
+        "zombie_nautilus" if variant()? == "warm" => "entity/nautilus/zombie_nautilus_coral".into(),
+        "axolotl" => {
+            let color = ["lucy", "wild", "gold", "cyan", "blue"].get(number("Variant")?)?;
+            format!("entity/axolotl/axolotl_{color}")
+        }
+        "parrot" => {
+            let color = ["red_blue", "blue", "green", "yellow_blue", "grey"].get(number("Variant")?)?;
+            format!("entity/parrot/parrot_{color}")
+        }
+        "shulker" => {
+            const DYES: [&str; 16] = [
+                "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple",
+                "blue", "brown", "green", "red", "black",
+            ];
+            // One that was never dyed has a number past them.
+            format!("entity/shulker/shulker_{}", DYES.get(number("Color")?)?)
+        }
+        "copper_golem" => match text("weather_state")?.as_str() {
+            w @ ("exposed" | "weathered" | "oxidized") => format!("entity/copper_golem/copper_golem_{w}"),
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -93,6 +119,12 @@ mod tests {
         assert_eq!(one("minecraft:horse", "Variant", Tag::Int(-1)), None);
         let wolf = one("minecraft:wolf", "variant", text("minecraft:ashen"));
         assert_eq!(wolf.as_deref(), Some("entity/wolf/wolf_ashen"));
+        let parrot = one("minecraft:parrot", "Variant", Tag::Int(2));
+        assert_eq!(parrot.as_deref(), Some("entity/parrot/parrot_green"));
+        let shulker = |n| one("minecraft:shulker", "Color", Tag::Byte(n));
+        assert_eq!((shulker(14).as_deref(), shulker(16)), (Some("entity/shulker/shulker_red"), None));
+        let golem = one("minecraft:copper_golem", "weather_state", text("oxidized"));
+        assert_eq!(golem.as_deref(), Some("entity/copper_golem/copper_golem_oxidized"));
         assert_eq!(coat("minecraft:zombie", &Compound::new()), None);
     }
 }

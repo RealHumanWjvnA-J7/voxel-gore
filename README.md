@@ -235,8 +235,7 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **A hat that fell** is drawn along with whoever lost it, so it isn't seen while they are out of sight. It is only for the eye:
   a helmet's item drops, or doesn't, as the game has it.
 - **Looks.** Armour trims, players' capes, the clothes of babies and guns in hand are not drawn on bodies. What a creature
-  drops as it dies is seen on its body too. Wounded living pigs, cows and chickens show the
-  temperate texture (dead ones their own); sheep and the undead lose overlays such as wool on that part.
+  drops as it dies is seen on its body too. Wounded living sheep and the undead lose overlays such as wool on that part.
 - **X-ray.** Villagers, sheep, drowned, strays, bogged, zombie villagers and wolves wear a layer that mods can't make clear, so only
   their insides are drawn, moved by this mod's own walk. Babies are left as they are.
 - **Blood on a held thing** tints all of it, and only swords, axes, other tools and maces. Creatures of the second table get none

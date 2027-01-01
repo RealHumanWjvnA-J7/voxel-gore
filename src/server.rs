@@ -1550,6 +1550,9 @@ impl Wounded {
         }
         let mut all = worn(host, self.entity);
         all.retain(|w| matches!(w, Worn::Layer { .. } | Worn::Gear { .. }));
+        if let Some(texture) = coat_of(host, self.entity) {
+            all.push(Worn::Layer { layer: crate::dress::COAT.into(), texture, tint: 0xFF_FFFF });
+        }
         let bytes = crate::state::encode_worn(&all);
         if self.clothes.as_ref() != Some(&bytes) {
             let at = holder(host, self.entity);

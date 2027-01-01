@@ -1586,7 +1586,11 @@ impl Scene {
             return true;
         };
         let clothes = WORN.get_existing(host, holder).ok().flatten().and_then(|b| decode_worn(&b)).unwrap_or_default();
-        let (mut texture, mut skin, main) = self.skin(host, species, player, None, false);
+        let coat = clothes.iter().find_map(|w| match w {
+            Worn::Layer { layer, texture, .. } if layer == crate::dress::COAT => Some(texture.as_str()),
+            _ => None,
+        });
+        let (mut texture, mut skin, main) = self.skin(host, species, player, coat, false);
         let rigs = self.rigs_of(host, species);
         let (rig, strange) = self.rig_of(id, species);
         let pack = rigs.get(rig).filter(|r| r.fit.is_some() && !SPECIES[species].loose);

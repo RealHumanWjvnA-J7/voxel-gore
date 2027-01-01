@@ -27,6 +27,8 @@ pub enum Worn {
     /// It carries chests.
     Chests,
 }
+/// The name of no layer: the texture told with it is the creature's own.
+pub const COAT: &str = "coat";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Right,
