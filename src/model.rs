@@ -36,6 +36,8 @@ pub enum Tissue {
     Plant,
     /// Endermen.
     Ender,
+    /// Spiders: what runs in them isn't red.
+    Insect,
     /// Golems: no soft layers, sparks of metal instead of blood.
     Metal,
 }
@@ -48,6 +50,7 @@ impl Tissue {
             Self::Bone => Some(0xD8_D2BE),
             Self::Plant => Some(0x3E_7A2B),
             Self::Ender => Some(0x7A_1FA8),
+            Self::Insect => Some(0x7C_8A1E),
             Self::Metal => Some(0xB8_B4AC),
         }
     }
@@ -74,6 +77,8 @@ pub struct PartDef {
     pub pivot: [f32; 3],
     /// Its turn about x in the rest pose: a quadruped's body lies down.
     pub x_rot: f32,
+    /// Its turns about y and z: a spider's legs are spread.
+    pub yz_rot: [f32; 2],
     /// The first box is the one that is cut through; the others (a snout, a nose) go with it.
     pub boxes: &'static [BoxDef],
 }
@@ -87,6 +92,7 @@ pub enum Gait {
     Villager,
     Chicken,
     Golem,
+    Spider,
 }
 #[derive(Debug, PartialEq)]
 pub struct BodyDef {
@@ -132,7 +138,23 @@ const fn p(
         role,
         pivot,
         x_rot,
+        yz_rot: [0.0; 2],
         boxes,
+    }
+}
+/// A spider's leg, spread by `y` and `z`.
+const fn spread(
+    name: &'static str,
+    right: bool,
+    along: f32,
+    y: f32,
+    z: f32,
+    boxes: &'static [BoxDef],
+) -> PartDef {
+    let side = if right { -1.0 } else { 1.0 };
+    PartDef {
+        yz_rot: [-side * y, side * z],
+        ..p(name, Role::Leg(right), [side * 4.0, 15.0, along], 0.0, boxes)
     }
 }
 const DOWN: f32 = std::f32::consts::FRAC_PI_2;
@@ -700,6 +722,27 @@ body!(
     V_L_LEG,
 );
 
+const R_SPAN: &[BoxDef] = &[b(-15.0, -1.0, -1.0, 16, 2, 2)];
+const L_SPAN: &[BoxDef] = &[b(-1.0, -1.0, -1.0, 16, 2, 2)];
+const OUTER: f32 = std::f32::consts::FRAC_PI_4;
+const INNER: f32 = std::f32::consts::FRAC_PI_8;
+const FLAT: f32 = 0.581_194_64;
+body!(
+    SPIDER,
+    Spider,
+    p("body0", Role::Torso, [0.0, 15.0, 0.0], 0.0, &[b(-3.0, -3.0, -3.0, 6, 6, 6)]),
+    p("body1", Role::Torso, [0.0, 15.0, 9.0], 0.0, &[b(-5.0, -4.0, -6.0, 10, 8, 12)]),
+    p("head", Role::Head, [0.0, 15.0, -3.0], 0.0, &[b(-4.0, -4.0, -8.0, 8, 8, 8)]),
+    spread("right_hind_leg", R, 2.0, OUTER, OUTER, R_SPAN),
+    spread("left_hind_leg", L, 2.0, OUTER, OUTER, L_SPAN),
+    spread("right_middle_hind_leg", R, 1.0, INNER, FLAT, R_SPAN),
+    spread("left_middle_hind_leg", L, 1.0, INNER, FLAT, L_SPAN),
+    spread("right_middle_front_leg", R, 0.0, -INNER, FLAT, R_SPAN),
+    spread("left_middle_front_leg", L, 0.0, -INNER, FLAT, L_SPAN),
+    spread("right_front_leg", R, -1.0, -OUTER, OUTER, R_SPAN),
+    spread("left_front_leg", L, -1.0, -OUTER, OUTER, L_SPAN),
+);
+
 macro_rules! species {
     ($($name:literal $layer:literal $texture:literal $body:ident $tissue:ident $scale:literal $loose:literal;)+) => {
         pub static SPECIES: &[Species] = &[$(Species {
@@ -735,6 +778,8 @@ species! {
     "sheep" "sheep" "entity/sheep/sheep" SHEEP Flesh 1.0 false;
     "chicken" "chicken" "entity/chicken/chicken_temperate" CHICKEN Flesh 1.0 false;
     "creeper" "creeper" "entity/creeper/creeper" CREEPER Plant 1.0 false;
+    "spider" "spider" "entity/spider/spider" SPIDER Insect 1.0 false;
+    "cave_spider" "cave_spider" "entity/spider/cave_spider" SPIDER Insect 0.7 false;
     "iron_golem" "iron_golem" "entity/iron_golem/iron_golem" IRON_GOLEM Metal 1.0 false;
     "horse" "horse" "entity/horse/horse_brown" HORSE Flesh 1.1 true;
     "donkey" "donkey" "entity/horse/donkey" HORSE Flesh 0.87 true;
@@ -790,8 +835,23 @@ impl PartDef {
     pub fn rest(&self) -> Pose {
         Pose {
             p: self.pivot.map(f64::from),
-            q: Quat::axis_angle([1.0, 0.0, 0.0], f64::from(self.x_rot)),
+            q: Quat::euler_zyx(
+                self.x_rot.into(),
+                self.yz_rot[0].into(),
+                self.yz_rot[1].into(),
+            ),
         }
+    }
+    /// Where the part hangs on the trunk. A spider's abdomen does so by its near end, and not by
+    /// its middle, which it turns about.
+    pub fn joint(&self) -> [f32; 3] {
+        if self.role != Role::Torso {
+            return self.pivot;
+        }
+        let b = &self.boxes[0];
+        let mut at: [f32; 3] = std::array::from_fn(|a| b.min[a] + f32::from(b.size[a]) * 0.5);
+        at[self.long_axis()] = b.min[self.long_axis()];
+        self.rest().apply(at.map(f64::from)).map(|v| v as f32)
     }
     /// The axis a limb is cut across: the longest of its first box.
     pub fn long_axis(&self) -> usize {
@@ -833,8 +893,25 @@ mod tests {
         assert_eq!(species_index("minecraft:player"), Some(0));
         let pig = species_index("minecraft:pig").unwrap();
         assert_eq!(SPECIES[pig].kind, "minecraft:pig");
-        assert_eq!(species_index("minecraft:spider"), None);
+        assert!(species_index("minecraft:spider").is_some());
         assert_eq!(species_index("somemod:beast"), None);
+    }
+    /// A spider's feet are out to its sides, each on its own.
+    #[test]
+    fn a_spider_stands_on_eight_feet() {
+        let s = &SPECIES[species_index("minecraft:cave_spider").unwrap()];
+        let feet: Vec<V3> = (s.body.parts.iter())
+            .filter(|p| matches!(p.role, Role::Leg(_)))
+            .map(|p| {
+                let out = if p.pivot[0] < 0.0 { -15.0 } else { 15.0 };
+                p.rest().apply([out, 0.0, 0.0])
+            })
+            .collect();
+        assert_eq!(feet.len(), 8);
+        for (i, f) in feet.iter().enumerate() {
+            assert!(f[0].abs() > 10.0 && f[1] > 22.0 && f[1] < 26.5, "{f:?}");
+            assert!(feet[..i].iter().all(|g| len(sub(*f, *g)) > 3.0));
+        }
     }
     #[test]
     fn frames_agree() {

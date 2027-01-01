@@ -57,6 +57,8 @@ pub fn assemble(layout: &Layout, body: &BodyState, jointed: bool) -> Assembly {
         let state = &body.parts[pi];
         let mid = match p.def.role {
             Role::Head | Role::Extra => None,
+            // A spider's chest is no bigger than a fist.
+            Role::Torso if p.slices() < if layout.vs == 0 { 14 } else { 7 } => None,
             _ if p.slices() < if layout.vs == 0 { 12 } else { 6 } => None,
             _ => Some(state.hang.map_or(p.slices() / 2, usize::from)),
         };
@@ -80,6 +82,10 @@ pub fn assemble(layout: &Layout, body: &BodyState, jointed: bool) -> Assembly {
                 });
                 if p.def.role == Role::Torso {
                     trunk.push(at);
+                    // More of a trunk hangs on the first of it.
+                    if joined && layout.parts[..pi].iter().any(|q| q.def.role == Role::Torso) {
+                        hangs.push((pi, at));
+                    }
                 } else if joined {
                     hangs.push((pi, at));
                 }
@@ -111,9 +117,10 @@ pub fn assemble(layout: &Layout, body: &BodyState, jointed: bool) -> Assembly {
     for (pi, at) in hangs {
         let part = &layout.parts[pi].def;
         // The trunk piece nearest the joint, if the trunk is still there around it.
-        let joint = part.pivot.map(f64::from);
+        let joint = part.joint().map(f64::from);
         let near = trunk
             .iter()
+            .filter(|&&t| usize::from(out.pieces[t].part) != pi)
             .map(|&t| (t, distance(layout, &out.pieces[t], joint)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .filter(|(_, d)| *d < 5.0);
@@ -121,9 +128,10 @@ pub fn assemble(layout: &Layout, body: &BodyState, jointed: bool) -> Assembly {
             out.joints.push(Joint {
                 a: t as u8,
                 b: at as u8,
-                at: part.pivot,
+                at: part.joint(),
                 limit: match part.role {
                     Role::Head => 0.8,
+                    Role::Torso => 0.5,
                     Role::Extra => 0.6,
                     _ => 1.5,
                 },
@@ -894,6 +902,22 @@ mod tests {
         let kept: usize = a.pieces.iter().map(|p| p.keep.count()).sum();
         assert_eq!(kept, z.voxels());
         assert!(assemble(z, &b, false).joints.is_empty());
+    }
+    #[test]
+    fn a_spider_is_chest_abdomen_head_and_eight_bent_legs() {
+        let (s, b) = body("minecraft:spider");
+        let a = assemble(s, &b, true);
+        assert_eq!((a.pieces.len(), a.joints.len()), (20, 19));
+        // The abdomen hangs on the chest where they meet, and every leg on the chest.
+        let part = |i: u8| usize::from(a.pieces[usize::from(i)].part);
+        let waist = a.joints.iter().find(|j| [part(j.a), part(j.b)] == [0, 1]).unwrap();
+        assert_eq!(waist.at, [0.0, 15.0, 3.0]);
+        assert_eq!(a.joints.iter().filter(|j| part(j.a) == 0 && part(j.b) > 2).count(), 8);
+        // Without its abdomen the rest still holds together.
+        let (_, mut b) = body("minecraft:spider");
+        b.lose(s, 1);
+        let a = assemble(s, &b, true);
+        assert_eq!((a.pieces.len(), a.joints.len()), (18, 17));
     }
     #[test]
     fn a_lost_arm_leaves_no_piece_and_no_joint() {

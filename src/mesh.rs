@@ -61,7 +61,9 @@ pub fn skin_of(tree: &ModelPart, body: &BodyDef) -> Option<Skin> {
     for def in body.parts {
         let (part, at) = find(tree, def.name, [0.0; 3])?;
         let far = (0..3).any(|a| (at[a] - def.pivot[a]).abs() > 1.05);
-        if far || (part.initial_pose().x_rot - def.x_rot).abs() > 0.1 {
+        let (is, [y, z]) = (part.initial_pose(), def.yz_rot);
+        let turned = [is.x_rot - def.x_rot, is.y_rot - y, is.z_rot - z];
+        if far || turned.iter().any(|d| d.abs() > 0.1) {
             return None;
         }
         let mut boxes = Vec::new();
@@ -585,7 +587,7 @@ pub mod tests {
                 cubes = cubes.add_box(min, size);
             }
             let [x, y, z] = def.pivot;
-            let pose = PartPose::offset_and_rotation(x, y, z, def.x_rot, 0.0, 0.0);
+            let pose = PartPose::offset_and_rotation(x, y, z, def.x_rot, def.yz_rot[0], def.yz_rot[1]);
             mesh.add_or_replace_child(root, def.name, cubes, pose);
         }
         LayerDefinition::create(mesh, 64, 64).bake_root()

@@ -98,6 +98,8 @@ pub struct Nerves {
     model: Vec<Option<Quat>>,
     /// Goes on two legs.
     biped: bool,
+    /// Goes on more than four, spread to its sides.
+    crawler: bool,
     /// Where it was hit: the piece, and the place in its frame, in blocks.
     wound: Option<(usize, V3)>,
 }
@@ -223,6 +225,7 @@ impl Nerves {
             limbs,
             model,
             biped: whole <= 2,
+            crawler: whole > 4,
             wound,
         })
     }
@@ -340,6 +343,18 @@ impl Nerves {
             let (fore, out) = (base.rotate([0.0, 0.0, -1.0]), base.rotate([l.side, 0.0, 0.0]));
             // Where the limb goes, how its far half bends from that, and with what strength.
             let (to, bend, gain) = match l.role {
+                Role::Leg(_) if self.crawler => {
+                    let down = base.rotate([0.0, 1.0, 0.0]);
+                    if stand > 0.0 {
+                        let to = add(hang, mul(fore, 0.3 * wave(l, 1.6)));
+                        (to, mul(down, 0.8), 0.012 * stand)
+                    } else {
+                        // They curl up under it, twitching.
+                        let curl = 0.9 + 0.7 * wave(l, 1.4) * vigor;
+                        let to = add(hang, mul(down, curl));
+                        (to, add(mul(down, 1.2), mul(out, -1.1)), 0.03 * vigor)
+                    }
+                }
                 Role::Leg(_) if stand > 0.0 => {
                     // Steps under a body that drifts, one leg after the other.
                     let even = if self.biped { l.side > 0.0 } else { (l.side > 0.0) != l.front };

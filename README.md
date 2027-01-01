@@ -41,7 +41,7 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
 | Full voxel bodies | |
 |---|---|
 | Players and like them | players (wide and slim), zombie, husk, drowned, zombified piglin, piglin, piglin brute, skeleton, stray, bogged, wither skeleton, enderman |
-| Others | villager, wandering trader, witch, pig, cow, mooshroom, sheep, chicken, creeper, iron golem |
+| Others | spider, cave spider, villager, wandering trader, witch, pig, cow, mooshroom, sheep, chicken, creeper, iron golem |
 
 | Bodies once dead | |
 |---|---|

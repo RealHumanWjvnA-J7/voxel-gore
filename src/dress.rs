@@ -808,7 +808,7 @@ mod tests {
         let root = mesh.root();
         for def in SPECIES[kind].body.parts {
             let [x, y, z] = def.pivot;
-            let pose = PartPose::offset_and_rotation(x, y, z, def.x_rot, 0.0, 0.0);
+            let pose = PartPose::offset_and_rotation(x, y, z, def.x_rot, def.yz_rot[0], def.yz_rot[1]);
             let cubes = || {
                 let cubes = CubeListBuilder::create().tex_offs(0, 0);
                 let size = |s: [u8; 3]| s.map(f32::from);

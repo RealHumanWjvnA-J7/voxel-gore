@@ -733,6 +733,9 @@ fn inside(tissue: Tissue, paint: Paint) -> u32 {
         (Tissue::Plant, _) => 0x4E_8A36,
         (Tissue::Ender, Paint::Bone) => 0xCF_B8DC,
         (Tissue::Ender, _) => 0x4A_1C63,
+        (Tissue::Insect, Paint::Bone) => 0x4A_3B30,
+        (Tissue::Insect, Paint::Organ) => 0x8E_8A3C,
+        (Tissue::Insect, _) => 0x77_6A32,
         (_, Paint::Bone) => 0xEC_E3CB,
         (_, Paint::Organ) => 0x8C_1F3A,
         (Tissue::Rotten, Paint::Flesh) => 0x74_3A2C,
@@ -745,6 +748,7 @@ fn soft(tissue: Tissue) -> (u32, u32) {
         Tissue::Rotten => (0x9A_8468, 0x86_6A52),
         Tissue::Plant => (0x86_B05C, 0x6E_9A48),
         Tissue::Ender => (0xB6_8CD8, 0x8A_54AE),
+        Tissue::Insect => (0xB8_B872, 0xA0_9A4C),
         _ => (0xDC_A7A4, 0xCB_8078),
     }
 }
@@ -878,6 +882,21 @@ fn gait(gait: Gait, def: &PartDef, e: &Frame) -> Pose {
     let x_rot = match (def.role, gait) {
         (Role::Head, _) => {
             pose.q = Quat::euler_zyx(e.head[0].to_radians(), e.head[1].to_radians(), 0.0);
+            return pose;
+        }
+        (Role::Leg(right), Gait::Spider) => {
+            // `SpiderModel.setupAnim`: each pair a quarter of a step or a half after the other.
+            let late = match (def.name.contains("middle"), def.name.contains("hind")) {
+                (false, true) => 0.0,
+                (true, true) => 1.0,
+                (true, false) => 0.5,
+                (false, false) => 1.5,
+            } * std::f64::consts::PI;
+            let side = if right { 1.0 } else { -1.0 };
+            let y = -((at * 2.0 + late).cos() * 0.4) * speed * side;
+            let z = ((at + late).sin() * 0.4).abs() * speed * side;
+            let [ry, rz] = def.yz_rot.map(f64::from);
+            pose.q = Quat::euler_zyx(0.0, ry + y, rz + z);
             return pose;
         }
         // Diagonal legs go together.

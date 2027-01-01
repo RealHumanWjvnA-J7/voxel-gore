@@ -507,7 +507,8 @@ mod tests {
             let doll = Ragdoll::new(r.layout, &r.parts, &r.stand);
             let frame = Motion::of(Phase::Moving, &doll).encode().len();
             most = most.max(r.encode().len());
-            assert!(frame < 700, "{}: {frame}", s.kind);
+            // A spider is twenty pieces, most others eleven.
+            assert!(frame < 55 * r.parts.pieces.len() + 100, "{}: {frame}", s.kind);
         }
         assert!(most < 6000, "{most}");
     }
