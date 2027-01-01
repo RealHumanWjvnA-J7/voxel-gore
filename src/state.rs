@@ -351,6 +351,8 @@ pub struct Motion {
     pub phase: Phase,
     /// Ticks the body has moved of itself.
     pub lived: u32,
+    /// How charred it is: 255 is black all over.
+    pub burnt: u8,
     /// The entity that carries it, the piece it holds and where on that.
     pub held: Option<(u32, u8, V3)>,
     /// Each piece's pose, speed and spin.
@@ -362,6 +364,7 @@ impl Motion {
         Self {
             phase,
             lived: r.lived,
+            burnt: 0,
             held: None,
             pieces: r.bodies.iter().map(piece).collect(),
         }
@@ -374,6 +377,7 @@ impl Motion {
             Phase::Settled => 1,
             Phase::Sinking => 2,
         });
+        o.u8(self.burnt);
         if self.phase == Phase::Moving {
             o.u32(self.lived);
             if let Some((by, piece, at)) = &self.held {
@@ -399,6 +403,7 @@ impl Motion {
             2 => Phase::Sinking,
             _ => return None,
         };
+        let burnt = i.u8()?;
         let lived = if phase == Phase::Moving { i.u32()? } else { 0 };
         let held = if kind == 3 { Some((i.u32()?, i.u8()?, i.v3()?)) } else { None };
         let mut pieces = Vec::new();
@@ -417,7 +422,7 @@ impl Motion {
         }
         let there = |h: &(u32, u8, V3)| usize::from(h.1) < pieces.len();
         let held = held.filter(there);
-        Some(Self { phase, lived, held, pieces })
+        Some(Self { phase, lived, burnt, held, pieces })
     }
 }
 
@@ -524,13 +529,15 @@ mod tests {
         }
         let mut carried = Motion::of(Phase::Moving, &doll);
         carried.held = Some((8, 2, [0.25, -0.5, 0.0]));
+        carried.burnt = 200;
+        assert_eq!(Motion::decode(&carried.encode()).unwrap().burnt, 200);
         assert_eq!(Motion::decode(&carried.encode()).unwrap().held, carried.held);
         carried.held = Some((8, 200, [0.0; 3]));
         assert_eq!(Motion::decode(&carried.encode()).unwrap().held, None);
         assert!(Motion::decode(&[]).is_none());
         assert!(Motion::decode(&[9]).is_none());
         let mut bad = Motion::of(Phase::Settled, &doll).encode();
-        bad[1..5].copy_from_slice(&f32::NAN.to_le_bytes());
+        bad[2..6].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(Motion::decode(&bad).is_none());
     }
 }

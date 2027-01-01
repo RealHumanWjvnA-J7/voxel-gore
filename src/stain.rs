@@ -471,6 +471,34 @@ impl Films {
         }
     }
 
+    /// Takes up to `most` of the wet blood within `reach` blocks of `p`, and its colour: what
+    /// sticks to a foot. What has dried stays.
+    pub fn soak(&mut self, p: V3, n: V3, reach: f64, most: f64) -> Option<(f64, u32)> {
+        let (home, _) = self.cell(p, n);
+        let far = (reach * f64::from(self.side)).ceil() as i32;
+        let area = self.area();
+        let mut got: Option<(f64, u32)> = None;
+        for (a, b) in (-far..=far).flat_map(|b| (-far..=far).map(move |a| (a, b))) {
+            let left = most - got.map_or(0.0, |g| g.0);
+            if left <= 0.0 {
+                break;
+            }
+            let (key, i) = self.place(home.beside(a, b));
+            let now = self.now;
+            let face = self.index.get(&key).and_then(|s| self.faces[*s].as_mut());
+            let Some(f) = face else { continue };
+            let d = &mut f.dabs[i];
+            if d.volume < 0.15 || now.wrapping_sub(d.born) > DRY / 2 {
+                continue;
+            }
+            let take = (f64::from(d.volume) * 0.35).min(left / area);
+            d.volume -= take as f32;
+            f.stale = true;
+            got = Some((got.map_or(0.0, |g| g.0) + take * area, d.color));
+        }
+        got
+    }
+
     /// One tick. `room` is how many drops may still fall. Returns what falls from the films.
     pub fn tick(&mut self, room: usize, ground: &dyn Ground) -> Vec<Drip> {
         if self.now.is_multiple_of(self.every.max(1)) {

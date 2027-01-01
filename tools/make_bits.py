@@ -60,3 +60,12 @@ for name, make in [("flesh", flesh), ("bone", bone), ("brain", brain), ("gut", g
     with open(os.path.join(ROOT, "models", "bit", f"{name}.json"), "w") as f:
         json.dump(model, f, indent=2)
         f.write("\n")
+
+# The same two as a wound shows them, in a body.
+for name, make in [("brain", brain), ("gut", gut)]:
+    img = Image.new("RGBA", (16, 16))
+    for y, row in enumerate(make()):
+        for x, v in enumerate(row):
+            v = max(0, min(255, int(v)))
+            img.putpixel((x, y), (v, v, v, 255))
+    img.save(os.path.join(ROOT, "textures", "entity", f"{name}.png"))

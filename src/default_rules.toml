@@ -15,6 +15,10 @@ mutilate_bodies = true
 push_bodies = true
 # Players can pick up bodies and chunks with a key, and put them down with it (Options > Controls > Voxel Gore).
 carry_bodies = true
+# Fire and lava char bodies. Lava takes them in the end.
+burn_bodies = true
+# A very long fall bursts who dies of it, and a heavy blunt blow (an anvil, a mace, a golem) crushes what it kills.
+bursting = "preset"
 # The chance (0 to 1) that a limb whose bone is cut hangs by its flesh instead of coming off.
 tendon_chance = "preset"
 # jointed, simple (loose pieces) or off (vanilla's death).

@@ -52,6 +52,10 @@ pub struct Server {
     pub push_bodies: bool,
     /// Players can pick bodies up.
     pub carry_bodies: bool,
+    /// Fire and lava char them.
+    pub burn_bodies: bool,
+    /// The dead burst on a very long fall, and a heavy blow crushes what it kills.
+    pub burst: bool,
     pub hang_chance: f64,
     pub ragdolls: Ragdolls,
     pub impulse: f64,
@@ -82,6 +86,8 @@ impl Server {
             cut_bodies: true,
             push_bodies: true,
             carry_bodies: true,
+            burn_bodies: true,
+            burst: preset >= Preset::Medium,
             hang_chance: preset.pick([0.0, 0.0, 0.6, 0.5, 0.3]),
             ragdolls: if preset == Preset::Off {
                 Ragdolls::Off
@@ -196,6 +202,8 @@ impl Server {
             "mutilate_bodies" => self.cut_bodies = yes(value)?,
             "push_bodies" => self.push_bodies = yes(value)?,
             "carry_bodies" => self.carry_bodies = yes(value)?,
+            "burn_bodies" => self.burn_bodies = yes(value)?,
+            "bursting" => self.burst = yes(value)?,
             "tendon_chance" => self.hang_chance = number(value, 0.0, 1.0)?,
             "ragdolls" => {
                 self.ragdolls = match value {
@@ -300,6 +308,12 @@ pub struct Client {
     pub double: bool,
     /// Rain and water carry it off.
     pub wash: bool,
+    /// Stumps spray in the beat of the heart.
+    pub arteries: bool,
+    /// Feet and dragged bodies carry it along.
+    pub prints: bool,
+    /// How loud wounds are, 0 to 2.
+    pub sounds: f32,
     pub wounds: bool,
     pub dismember: bool,
     pub ragdolls: bool,
@@ -399,6 +413,9 @@ impl Client {
             struggle: on("body.struggle"),
             pools: over("blood.pools", preset >= Preset::Medium),
             wash: on("blood.wash"),
+            arteries: on("blood.arteries"),
+            prints: on("blood.prints"),
+            sounds: number("body.sounds") as f32,
             double,
             wounds: over("body.wounds", preset != Preset::Off),
             dismember: over("body.dismemberment", preset >= Preset::Medium),
@@ -445,6 +462,8 @@ pub fn settings() -> Vec<mod_api::BuiltSettingSpec> {
         b.range("size", 0.2, 3.0, 0.1, 1.0);
         b.choice("pools", over(), 0);
         b.toggle("wash", true);
+        b.toggle("arteries", true);
+        b.toggle("prints", true);
         b.range("minutes", 0.0, 60.0, 1.0, 10.0);
         b.choice("resolution", names("resolution", &["auto", "8", "16", "32", "64"]), 0);
         b.choice("rate", names("rate", &["20", "10", "5", "2"]), 0);
@@ -461,6 +480,7 @@ pub fn settings() -> Vec<mod_api::BuiltSettingSpec> {
         b.choice("dismemberment", over(), 0);
         b.choice("ragdolls", over(), 0);
         b.toggle("struggle", true);
+        b.range("sounds", 0.0, 2.0, 0.1, 1.0);
     });
     b.group("who", |b| {
         b.toggle("players", true);

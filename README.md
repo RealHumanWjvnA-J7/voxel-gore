@@ -20,6 +20,11 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   along their way. What lands keeps its volume: it gathers in pools, spreads until it is thin, runs down walls, drips
   from edges and ceilings, and dries brown. Rain under open sky and water wash it away. Fists and falls draw none until
   the skin breaks.
+- **Arteries.** The stump of a lost limb or head sprays in heartbeats, weaker and weaker, for about ten seconds.
+- **What is inside.** A wound opens onto a rib cage with a heart between two lungs, a liver, guts below them, and a folded
+  brain in the skull.
+- **Footprints and drag marks.** Who walks through fresh blood carries it along and leaves prints that fade step by step. An
+  open body that slides, is shoved or dragged leaves a trail. Both take their blood from where it was: none is made.
 - **Chunks, brains and guts.** What a hit takes out flies: bits of flesh, chips of bone, and brain that sticks to walls
   and slides down. An opened belly lets its guts hang out, and a body cut in two is held together by them until they tear.
 - **Bodies can be moved.** Walk into a body or a chunk and it is shoved along. Look at one and press **N** to pick it up by
@@ -28,6 +33,10 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   the limb that wore them and are cut where it is cut.
 - **The dead can be cut up.** Blades, arrows, bullets and blasts go on carving bodies on the ground, and take pieces off.
 - **Blasts** tear craters and limbs off. A deadly one leaves a body in pieces.
+- **Fire chars.** What burns to death comes out black and smoking, and a body that lies in fire chars until it no longer
+  bleeds. Lava takes it in the end. A body that bleeds out turns pale.
+- **Very long falls burst a body,** and an anvil, a mace or a golem's fist crushes what it kills. It takes a hit far harder
+  than it had to be: one and a half times the full health for a fall, most of it for a blow.
 - **Ragdolls.** Up to 24 rigid pieces on ball joints with limits, thrown by the killing blow. They fall, bounce,
   float, settle, bleed out, and sink away.
 - **The dying struggle.** They stagger to stay on their feet, throw their arms out as they fall, hold their wound and
@@ -78,12 +87,13 @@ keeps the preset's value and is named in the console.
 | `ragdolls` | off | jointed | **jointed** | jointed | jointed | `jointed`, `simple` (loose pieces) or `off` |
 | `impulse` | 0 | 0.8 | **1** | 1.2 | 1.7 | How hard blows throw bodies |
 | `struggle_seconds` | 0 | 4 | **6** | 8 | 11 | About how long the dying go on moving; 0 is limp |
+| `bursting` | no | no | **yes** | yes | yes | Very long falls burst, heavy blows crush |
 | `chunk_seconds` | 0 | 15 | **30** | 60 | 120 | Before bodies and chunks sink |
 | `max_bodies` | 0 | 12 | **32** | 64 | 128 | At once; a new one replaces the oldest |
 | `voxels_per_tick` | 0 | 1500 | **4000** | 8000 | 16000 | Hits past it wait a tick |
 
 Not set by the preset: `double_detail` (`false`), `voxel_size` (1, or 2 for coarse), `wounds_heal`, `limbs_regrow`, `leg_loss_slows`,
-`arm_loss_drops_item`, `mutilate_bodies`, `push_bodies`, `carry_bodies`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
+`arm_loss_drops_item`, `mutilate_bodies`, `push_bodies`, `carry_bodies`, `burn_bodies`, `players`, `passive_mobs`, `hostile_mobs`, `bosses` (all `true`).
 
 ## Each player's looks
 
@@ -112,9 +122,9 @@ size, on or off for stains and pools, for rain and water washing them away, for 
 and the limits. With ragdolls off you see the usual death.
 
 Blood has more of its own: its **resolution** (8, 16, 32 or 64 cells along a block; 64 needs a fast computer and holds at
-most 1024 block sides), how many times a second it **flows**, the **minutes** it stays (10 at first, 0 for good, until the
+most 1024 block sides), switches for **spurting arteries** and for **footprints and drag marks**, how many times a second it **flows**, the **minutes** it stays (10 at first, 0 for good, until the
 most block sides is reached), and the two most-numbers above. **Chunks, brains and guts** have an amount, a switch for guts
-and the seconds they stay. **Dying bodies struggle** switches that off in worlds you host. Blood is seen twice as far as
+and the seconds they stay. **Dying bodies struggle** switches that off in worlds you host. **Sounds of wounds** sets how loud flesh and bone are. Blood is seen twice as far as
 bodies are drawn.
 
 ## Guns
@@ -160,6 +170,8 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **Ragdolls** start from the standing pose, not the one the creature died in. Only the dead struggle: the living don't
   stumble or clutch their wounds.
 - **Bits and guts** are each player's own, like blood: two players don't see the same ones.
+- **Fire** on the living leaves no mark until they die, and a body chars evenly, not from where the fire is.
+- **Organs** are only colours and textures by place: losing one does no more than losing flesh.
 
 ## What is kept
 
@@ -214,7 +226,8 @@ cargo horizon-mod build
 | `ragdoll.rs` | The solver |
 | `state.rs` | What is sent and saved |
 | `server.rs`, `client.rs`, `mesh.rs` | The two halves, and turning voxels into quads |
-| `blood.rs` | Drops and stains |
+| `blood.rs`, `stain.rs` | Drops and stains |
+| `artery.rs`, `tread.rs` | Stumps that spray, and feet that carry blood |
 | `config.rs` | Both sets of options |
 
 MIT. Written from scratch: no code, asset or texture of another mod is in it.

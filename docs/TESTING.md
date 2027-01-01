@@ -70,6 +70,16 @@ Set the same preset in the rules file and the settings page. In each cell, check
       mooshroom, a pillager with its crossbow. It moves with the limbs, and a cut off arm keeps its sleeve and item.
 - [ ] A wounded living villager keeps its hat, a wounded player their hat layer and sleeves.
 
+- [ ] Take an arm off a living zombie, and the head off another with a killing blow: blood sprays from the stump in beats,
+      away from the body, and is down to drips after ten seconds.
+- [ ] Open a cow's chest and belly: ribs, pink lungs, a red heart, pale guts. Open a skull: a pinkish brain with folds.
+- [ ] Walk through a fresh pool: prints left and right, in your direction, fading within about ten steps. None from a dry
+      pool, in the air or while you stand. Sheep and zombies leave them too. Carry or shove a bleeding body: it leaves a trail.
+- [ ] Burn a pig to death, and throw a body on a fire and into lava: it turns black, smokes, and lava takes it.
+- [ ] A cow that lies still turns paler as its pool grows.
+- [ ] Fall from 25 blocks (an ordinary body) and from 60 (it bursts). Drop an anvil on a villager: its head is crushed.
+- [ ] Hits into flesh and bone are heard, punches are not. Nothing ticks or repeats. At 0 all is silent.
+
 - [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and
       wide as before. Turn it on and off in mid-game. Note the frame rate with ten bodies about.
 

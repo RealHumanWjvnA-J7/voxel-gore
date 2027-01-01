@@ -473,11 +473,11 @@ fn model(faces: &[Face], ends: &Ends) -> Option<ModelPart> {
 }
 
 impl Outfit {
-    /// Draws it under the pose of its part's own frame, in blocks.
-    pub fn draw(&self, def: &PartDef, seed: i32, draw: &mut dyn BlockEntityDrawContext) {
+    /// Draws it under the pose of its part's own frame, in blocks. `tint` goes over the clothes.
+    pub fn draw(&self, def: &PartDef, seed: i32, tint: u32, draw: &mut dyn BlockEntityDrawContext) {
         for c in &self.cloths {
             draw.set_glint(c.foil);
-            draw.model_part(&c.part, &c.texture, c.tint);
+            draw.model_part(&c.part, &c.texture, crate::client::times(c.tint, tint));
             draw.set_glint(false);
         }
         let turn = |draw: &mut dyn BlockEntityDrawContext, axis: [f32; 3], by: f32| {

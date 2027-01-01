@@ -3,6 +3,7 @@
 //! A wounded part is hidden in the game's own model, and its voxels are drawn in its place by an
 //! entity layer. Bodies and chunks are entities whose drawing is replaced; between the server's
 //! key frames the same solver runs here.
+use crate::artery::{self, Artery, Mouth};
 use crate::blood::{Blood, Jet, bright, shade};
 use crate::config::{Client as Looks, HOST_DOUBLE, HOST_LIMP};
 use crate::damage::Class;
@@ -16,6 +17,7 @@ use crate::model::{
 use crate::ragdoll::{Hold, Ragdoll, Stand};
 use crate::stain::{Ground, Spot, Wet};
 use crate::state::{MOTION, Motion, Phase, REMAINS, Remains, SINK_TICKS, Splash, WOUNDS};
+use crate::tread::Treads;
 use crate::voxel::{Bits, BodyState, Layout};
 use mod_api::{
     BiomePrecipitation,
@@ -23,7 +25,8 @@ use mod_api::{
     EntityRenderState, EntityRenderer, EquipmentRender, EquipmentRenderPart, EquipmentRenderSlot,
     HiddenParts, Holder, HumanoidPart, Identifier, InstanceError, LightCoords, LightLayer, MobCategory, MobRender,
     ModelInstance, ModelPart, ModelPolygon, ModelRef, ModelVertex, Overlay, PackType, PartPose,
-    ParticleKey, ParticleOptions, PipelineDrawError, PipelineQuad, PosedParts, RenderPipelineRef, WorldDepth, WorldQuad,
+    ParticleKey, ParticleOptions, PipelineDrawError, PipelineQuad, PosedParts, RenderPipelineRef, SoundPlay, SoundSource, WorldDepth,
+    WorldQuad,
 };
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::atomic::Ordering;
@@ -59,16 +62,15 @@ const MOUTHS: usize = 16;
 const OWED: f64 = 0.3;
 const OWED_MOST: f64 = 520.0;
 const SEEPS: f64 = 0.012;
+/// What a wound leaves of it on the ground at each mark as it slides.
+const DRAGS: f64 = 1.3;
+/// Charred past this a body bleeds no more.
+const SEARED: u8 = 140;
+/// How far off feet leave prints, in blocks.
+const TREADS: f64 = 24.0;
 /// The share of a piece's drift that is left after a tick.
 const DRIFTS: f64 = 0.6;
 
-/// Where a wound opens: in its part's frame, in texels, and the way out.
-#[derive(Clone, Copy)]
-struct Mouth {
-    piece: usize,
-    at: V3,
-    out: V3,
-}
 /// Quads of one look, as the game takes them: in one go.
 struct Batch {
     paint: Paint,
@@ -100,6 +102,8 @@ struct Wounds {
     gone: usize,
     /// How hard it bleeds: up with each hit, down as it runs out.
     pressure: f64,
+    /// Limbs lost of late.
+    arteries: Vec<Artery>,
     /// How the body stood when it was last drawn, and its parts.
     seen: Option<(Stand, Vec<Pose>)>,
     category: Category,
@@ -124,10 +128,17 @@ struct Lying {
     held: Option<u32>,
     /// Its make-up as the server sent it, by which a cut one is told.
     sent: Vec<u8>,
-    /// The blood still in it that the ground will get.
+    /// The blood still in it that the ground will get, and how much that was.
     owed: f64,
+    full: f64,
     mouths: Vec<Mouth>,
     pressure: f64,
+    arteries: Vec<Artery>,
+    /// Where each piece last left its mark as it slid.
+    trail: Vec<V3>,
+    /// How charred it is, 255 at most, and the ticks it still smokes.
+    burnt: u8,
+    smokes: u32,
     shown: bool,
 }
 
@@ -139,6 +150,10 @@ struct Scene {
     /// Species whose model a resource pack replaces.
     reshaped: HashMap<usize, bool>,
     blood: Blood,
+    treads: Treads,
+    /// Ticks until the next hit is heard.
+    quiet: u32,
+    now: u32,
     gibs: Gibs,
     /// Guts to come: whose, where they were hit, how many strands, and the ticks left to find them.
     guts: Vec<(u32, V3, usize, u32)>,
@@ -166,6 +181,7 @@ struct Tools {
 pub struct Client {
     scene: Mutex<Scene>,
     pub dust: OnceLock<ParticleKey>,
+    pub smoke: OnceLock<ParticleKey>,
 }
 
 impl Client {
@@ -251,6 +267,9 @@ impl Client {
             s.choose(host, &looks);
             if !host.is_paused() {
                 s.advance(host, &looks);
+                if let Some(smoke) = self.smoke.get() {
+                    s.smoke(host, *smoke);
+                }
             }
         }
         // What the hooks noted meanwhile stays noted.
@@ -294,6 +313,15 @@ impl Client {
         let Some(level) = host.local_player().and_then(|p| p.level(host)) else {
             return;
         };
+        if s.quiet == 0 && looks.sounds > 0.0 {
+            for (name, volume, pitch) in heard(tissue, class, e).into_iter().flatten() {
+                let wobble = 0.9 + 0.2 * rng.unit() as f32;
+                let play = SoundPlay::at(name, SoundSource::Neutral, at);
+                let play = play.with_volume(volume * looks.sounds).with_pitch(pitch * wobble);
+                let _ = host.play_local_sound(&play, 0);
+                s.quiet = 2;
+            }
+        }
         let dust = self.dust.get().copied();
         let mut mist: Vec<(ParticleOptions, V3)> = Vec::new();
         {
@@ -551,7 +579,7 @@ impl Client {
             let pose = pose_of(&species.body.parts[m.part]);
             draw.push();
             place(draw, mul(pose.p, 1.0 / 16.0), pose.q);
-            batches(draw, &m.ready[0], &w.texture, species.tissue, red);
+            batches(draw, &m.ready[0], &w.texture, species.tissue, red, Aged::default());
             if !m.hanging.is_empty() {
                 // It hangs the way the ground is, and swings a little.
                 let ground = pose.q.unrotate([0.0, 1.0, 0.0]);
@@ -561,7 +589,7 @@ impl Client {
                 let hinge = mul(m.hinge, 1.0 / 16.0);
                 place(draw, hinge, q);
                 draw.translate(hinge.map(|v| -v as f32));
-                batches(draw, &m.ready[1], &w.texture, species.tissue, red);
+                batches(draw, &m.ready[1], &w.texture, species.tissue, red, Aged::default());
             }
             draw.pop();
         }
@@ -588,6 +616,7 @@ impl Client {
         };
         let from = sub(from, [0.0, sink, 0.0]);
         let scale = l.remains.stand.scale;
+        let aged = l.aged();
         for (i, (b, mesh)) in l.doll.bodies.iter().zip(meshes).enumerate() {
             let mut pose = l.before[i].lerp(&b.pose, partial);
             if let Some((p, q)) = l.drift.get(i) {
@@ -600,9 +629,9 @@ impl Client {
             place(draw, add(from, pose.p), pose.q);
             draw.scale([scale as f32; 3]);
             draw.translate(b.com.map(|v| (-v / 16.0) as f32));
-            batches(draw, mesh, &l.texture, species.tissue, false);
+            batches(draw, mesh, &l.texture, species.tissue, false, aged);
             if let (Some(o), Some(f)) = (l.worn.get(i), l.remains.parts.pieces.get(i)) {
-                o.draw(&species.body.parts[usize::from(f.part)], id as i32, draw);
+                o.draw(&species.body.parts[usize::from(f.part)], id as i32, aged.cloth(), draw);
             }
             draw.pop();
         }
@@ -717,7 +746,7 @@ impl EntityRenderLayer for Layer {
 fn rgb(c: u32) -> [f32; 3] {
     [c >> 16, c >> 8, c].map(|v| (v & 255) as f32 / 255.0)
 }
-fn times(a: u32, b: u32) -> u32 {
+pub(crate) fn times(a: u32, b: u32) -> u32 {
     [16, 8, 0]
         .into_iter()
         .map(|s| ((a >> s & 255) * (b >> s & 255) / 255) << s)
@@ -737,10 +766,55 @@ fn inside(tissue: Tissue, paint: Paint) -> u32 {
         (Tissue::Insect, Paint::Organ) => 0x8E_8A3C,
         (Tissue::Insect, _) => 0x77_6A32,
         (_, Paint::Bone) => 0xEC_E3CB,
+        (_, Paint::Brain) => soft(tissue).0,
+        (_, Paint::Gut) => soft(tissue).1,
+        (Tissue::Rotten, Paint::Heart) => 0x5C_1A18,
+        (Tissue::Rotten, Paint::Lung) => 0x8A_5E50,
+        (Tissue::Rotten, Paint::Liver) => 0x45_2018,
+        (_, Paint::Heart) => 0xA4_1420,
+        (_, Paint::Lung) => 0xD8_8480,
+        (_, Paint::Liver) => 0x70_241E,
         (_, Paint::Organ) => 0x8C_1F3A,
         (Tissue::Rotten, Paint::Flesh) => 0x74_3A2C,
         (Tissue::Flesh, Paint::Flesh) => 0xB4_2C26,
     }
+}
+/// What fire and the loss of blood did to a body.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Aged {
+    /// 0 to 1 each.
+    burnt: f32,
+    pale: f32,
+}
+impl Aged {
+    fn tint(self, paint: Paint) -> u32 {
+        let (black, pale) = match paint {
+            Paint::Skin => (0x30_2622, 0xCC_D4D8),
+            Paint::Bone => (0x70_6252, 0xFF_FFFF),
+            _ => (0x46_2A22, 0xD8_CCCC),
+        };
+        times(towards(black, self.burnt), towards(pale, self.pale))
+    }
+    fn cloth(self) -> u32 {
+        towards(0x38_302C, self.burnt)
+    }
+}
+/// White on the way to `c`, all the way at 1.
+fn towards(c: u32, by: f32) -> u32 {
+    let part = |s: u32| (255.0 + ((c >> s & 255) as f32 - 255.0) * by.clamp(0.0, 1.0)) as u32;
+    part(16) << 16 | part(8) << 8 | part(0)
+}
+/// What a hit sounds like: flesh, and bone. A sound, how loud and how high.
+fn heard(tissue: Tissue, class: Class, e: &Splash) -> [Option<(&'static str, f32, f32)>; 2] {
+    let wet = e.flesh + e.brain + e.guts;
+    let torn = wet >= 60 || class == Class::Blast && wet > 0;
+    let flesh = match tissue.bleeds() {
+        true if torn => Some(("minecraft:entity.slime.squish", 0.8, 0.55)),
+        true if wet >= 4 => Some(("minecraft:entity.slime.squish_small", 0.45, 0.75)),
+        _ => None,
+    };
+    let bone = (e.bone >= 2 && tissue != Tissue::Metal).then_some(("minecraft:block.bone_block.break", 0.5, 1.3));
+    [flesh, bone]
 }
 /// The colours of brain and of guts.
 fn soft(tissue: Tissue) -> (u32, u32) {
@@ -819,14 +893,17 @@ fn batches(
     texture: &str,
     tissue: Tissue,
     red: bool,
+    aged: Aged,
 ) {
     for b in all {
         let sprite = match b.paint {
             Paint::Skin => texture,
             Paint::Bone => "voxel_gore:entity/bone",
-            Paint::Flesh | Paint::Organ => "voxel_gore:entity/flesh",
+            Paint::Brain => "voxel_gore:entity/brain",
+            Paint::Gut => "voxel_gore:entity/gut",
+            _ => "voxel_gore:entity/flesh",
         };
-        let mut tint = inside(tissue, b.paint);
+        let mut tint = times(inside(tissue, b.paint), aged.tint(b.paint));
         if b.hurt {
             tint = times(tint, 0xB4_7C8C);
         }
@@ -1116,6 +1193,14 @@ impl Scene {
             if w.gone < before {
                 w.pressure = 0.0;
             }
+            if let Some(old) = &old {
+                // Those it had go on, and a limb lost just now begins.
+                w.arteries = old.arteries.clone();
+                let new = artery::living(layout, &state);
+                w.arteries.retain(|a| new.iter().any(|m| m.piece == a.mouth.piece));
+                let new = new.into_iter().filter(|m| old.lost.get(m.piece) == Some(&false));
+                w.arteries.extend(new.filter(|_| !SPECIES[species].loose).map(|m| Artery::new(m, 0.9)));
+            }
             (w.seen, w.shown) = old.map_or((None, false), |o| (o.seen, o.shown));
             self.wounds.insert(id, w);
         }
@@ -1140,6 +1225,8 @@ impl Scene {
             l.before = l.doll.bodies.iter().map(|b| b.pose).collect();
             (l.remains, l.sent, l.meshes) = (remains, bytes.clone(), None);
             l.mouths.clear();
+            l.arteries.clear();
+            l.trail.clear();
             l.pressure = 0.0;
         }
         if let Entry::Vacant(free) = self.lying.entry(id) {
@@ -1153,6 +1240,7 @@ impl Scene {
             let voxels: usize = remains.parts.pieces.iter().map(|p| p.keep.count()).sum();
             let small = remains.stand.scale.powi(2);
             let fine = remains.layout.fineness();
+            let owed = (voxels as f64 / fine * OWED * small).min(OWED_MOST);
             free.insert(Lying {
                 remains,
                 doll,
@@ -1165,9 +1253,14 @@ impl Scene {
                 drift: Vec::new(),
                 held: None,
                 sent: bytes,
-                owed: (voxels as f64 / fine * OWED * small).min(OWED_MOST),
+                owed,
+                full: owed,
                 mouths: Vec::new(),
                 pressure: 0.0,
+                arteries: Vec::new(),
+                trail: Vec::new(),
+                burnt: 0,
+                smokes: 0,
                 shown: false,
             });
         }
@@ -1184,6 +1277,11 @@ impl Scene {
         }
         l.doll.lived = l.doll.lived.max(m.lived);
         l.held = m.held.map(|h| h.0);
+        if m.burnt > l.burnt {
+            // It comes smoking out of the fire it died in, and a while after any other.
+            l.smokes = l.smokes.max(if m.burnt > 80 { 160 } else { 40 });
+            l.burnt = m.burnt;
+        }
         l.doll.hold = m.held.map(|(_, piece, at)| {
             let piece = usize::from(piece);
             Hold { piece, at, to: l.doll.bodies[piece].pose.apply(at) }
@@ -1241,6 +1339,12 @@ impl Scene {
                 // One that is cut again has little left to press it out.
                 let fresh = if l.owed > 0.0 { 1.0 } else { 0.25 };
                 l.pressure = (20.0 + l.mouths.len() as f64 * 5.0).min(90.0) * fresh;
+                // Only what died bleeds so, not the pieces off it.
+                if l.remains.victim != 0 {
+                    let stumps = artery::dead(layout, &l.remains.parts.pieces);
+                    let strong = if l.owed > l.full * 0.6 { 1.0 } else { 0.4 };
+                    l.arteries = stumps.into_iter().take(4).map(|m| Artery::new(m, strong)).collect();
+                }
             }
         }
         l.worn.clear();
@@ -1283,7 +1387,11 @@ impl Scene {
         self.gibs.most_strands = if looks.guts { STRANDS } else { 0 };
         let mut jets: Vec<Jet> = Vec::new();
         let mut seeps: Vec<(V3, f64, u32)> = Vec::new();
+        let mut drags: Vec<(V3, V3, u32)> = Vec::new();
         let size = 0.065 * f64::from(looks.particle_size);
+        let much = looks.particles / 70.0;
+        self.now = self.now.wrapping_add(1);
+        self.quiet = self.quiet.saturating_sub(1);
         for l in self.lying.values_mut() {
             l.age = l.age.saturating_add(1);
             for (b, now) in l.before.iter_mut().zip(&l.doll.bodies) {
@@ -1314,7 +1422,36 @@ impl Scene {
             if !l.shown || !tissue.bleeds() {
                 continue;
             }
+            // Burnt shut.
+            if l.burnt > SEARED {
+                l.arteries.clear();
+                continue;
+            }
             let texel = l.remains.stand.scale / 16.0;
+            if looks.prints && looks.pools && l.phase == Phase::Moving && l.owed > l.full * 0.1 {
+                let marks = l.slides(texel);
+                l.owed -= marks.len() as f64 * DRAGS;
+                drags.extend(marks.into_iter().map(|(at, along)| (at, along, looks.color(tissue))));
+            }
+            for a in l.arteries.iter_mut().filter(|_| looks.arteries) {
+                let (count, speed) = a.spurt(much, &mut rng);
+                let Some(b) = l.doll.bodies.get(a.mouth.piece).filter(|_| count > 0) else {
+                    continue;
+                };
+                l.owed = (l.owed - count as f64 * 0.5).max(0.0);
+                jets.push(Jet {
+                    from: add(l.remains.origin, b.pose.p),
+                    at: add(l.remains.origin, b.pose.apply(mul(sub(a.mouth.at, b.com), texel))),
+                    dir: b.pose.q.rotate(a.mouth.out),
+                    speed,
+                    spread: 0.07,
+                    count,
+                    size,
+                    color: looks.color(tissue),
+                    stains: true,
+                });
+            }
+            l.arteries.retain(|a| !a.dry());
             // What the heart no longer pushes out, its own weight does, from the lowest wound.
             if l.phase == Phase::Settled && l.owed > 0.5 && looks.pools {
                 let low = l
@@ -1368,10 +1505,14 @@ impl Scene {
             let Some(feet) = host.entity(*id).and_then(|e| e.position(host)) else {
                 continue;
             };
-            for (count, speed) in bleed {
-                let Some(m) = pick(&w.mouths, &mut rng) else {
-                    break;
-                };
+            let sprays = w.arteries.iter_mut().filter(|_| looks.arteries).map(|a| {
+                let (count, speed) = a.spurt(much, &mut rng);
+                (count, speed, 0.07, a.mouth)
+            });
+            let mut out: Vec<(usize, f64, f64, Mouth)> = sprays.filter(|s| s.0 > 0).collect();
+            w.arteries.retain(|a| !a.dry());
+            out.extend(bleed.filter_map(|(n, v)| Some((n, v, 0.18, pick(&w.mouths, &mut rng)?))));
+            for (count, speed, spread, m) in out {
                 let pose = poses[m.piece];
                 let from = stand.place(pose.apply(m.at));
                 let to = stand.place(pose.apply(add(m.at, m.out)));
@@ -1382,7 +1523,7 @@ impl Scene {
                     at: add(feet, from),
                     dir,
                     speed,
-                    spread: 0.18,
+                    spread,
                     count,
                     size,
                     color: looks.color(tissue),
@@ -1407,12 +1548,61 @@ impl Scene {
         for (at, volume, color) in seeps {
             self.blood.seep(at, volume, color, &ground);
         }
+        for (at, along, color) in drags {
+            let down = sub(at, [0.0, 0.3, 0.0]);
+            if let Some((p, n)) = ground.meets(add(at, [0.0, 0.05, 0.0]), down)
+                && n[1] > 0.5
+            {
+                self.blood.streak(p, n, along, 3.0, DRAGS, color, &ground);
+            }
+        }
+        if looks.prints && looks.pools {
+            self.tread(host, level, &ground);
+        }
         if looks.pools {
             for m in marks {
                 self.blood.smear(m.at, m.n, m.wide, m.volume, m.color, &ground);
             }
         }
         self.blood.tick(looks.pools, &ground, &mut rng);
+    }
+
+    /// Who walks near through blood, and with it.
+    fn tread(&mut self, host: &dyn ClientHost, level: mod_api::LevelRef, ground: &Here) {
+        if !self.now.is_multiple_of(2) {
+            return;
+        }
+        if self.blood.films.is_empty() && self.treads.clean() {
+            self.treads.clear();
+            return;
+        }
+        let (low, high) = (self.eye.map(|v| v - TREADS), self.eye.map(|v| v + TREADS));
+        for e in level.entities_in(host, low, high).unwrap_or_default() {
+            if host.living(e).is_none() || self.lying.contains_key(&e.id()) {
+                continue;
+            }
+            if let (Some(at), Some([wide, _])) = (e.position(host), e.dimensions(host)) {
+                self.treads.walk(e.id(), at, wide.clamp(0.2, 2.5), self.now, &mut self.blood, ground);
+            }
+        }
+        if self.now.is_multiple_of(100) {
+            self.treads.forget(self.now);
+        }
+    }
+    /// Smoke off what burnt of late.
+    fn smoke(&mut self, host: &mut dyn ClientHost, key: ParticleKey) {
+        let mut rng = Rng(self.rng ^ 0x51);
+        let puff = ParticleOptions::simple(key);
+        for l in self.lying.values_mut().filter(|l| l.smokes > 0) {
+            l.smokes -= 1;
+            let bodies = &l.doll.bodies;
+            if !l.shown || bodies.is_empty() || rng.unit() > 0.3 {
+                continue;
+            }
+            let b = &bodies[(rng.unit() * bodies.len() as f64) as usize % bodies.len()];
+            let at = add(add(l.remains.origin, b.pose.p), mul(rng.dir(), 0.12));
+            host.add_particle(&puff, at, [0.0, 0.03, 0.0]);
+        }
     }
 
     /// Where a hook on a body is now: on its remains, or on it as it lives.
@@ -1652,6 +1842,7 @@ fn wounds(
         mouths: Vec::new(),
         gone: (state.gone() as f64 / layout.fineness()).ceil() as usize,
         pressure: 0.0,
+        arteries: Vec::new(),
         seen: None,
         category: Category::Passive,
         shown: false,
@@ -1738,6 +1929,42 @@ fn tendon(out: &mut Vec<Quad>, at: V3, down: V3) {
 }
 
 impl Lying {
+    fn aged(&self) -> Aged {
+        let bled = if self.full > 0.0 { 1.0 - self.owed / self.full } else { 0.0 };
+        let pale = self.remains.layout.tissue == Tissue::Flesh;
+        Aged { burnt: f32::from(self.burnt) / 255.0, pale: if pale { bled as f32 } else { 0.0 } }
+    }
+    /// The open wounds that slid along since they last left a mark: where, and which way.
+    fn slides(&mut self, texel: f64) -> Vec<(V3, V3)> {
+        let bodies = &self.doll.bodies;
+        let mut lowest: Vec<Option<V3>> = vec![None; bodies.len()];
+        for m in &self.mouths {
+            let Some(b) = bodies.get(m.piece) else { continue };
+            let at = add(self.remains.origin, b.pose.apply(mul(sub(m.at, b.com), texel)));
+            let low = &mut lowest[m.piece];
+            if low.is_none_or(|l| at[1] < l[1]) {
+                *low = Some(at);
+            }
+        }
+        if self.trail.len() != bodies.len() {
+            // It starts where it is.
+            self.trail = (0..bodies.len()).map(|i| lowest[i].unwrap_or_default()).collect();
+        }
+        let mut out = Vec::new();
+        for (last, at) in self.trail.iter_mut().zip(&lowest) {
+            let Some(at) = at else { continue };
+            let way = [at[0] - last[0], 0.0, at[2] - last[2]];
+            let far = len(way);
+            if far < 0.2 {
+                continue;
+            }
+            *last = *at;
+            if far < 1.5 && out.len() < 3 {
+                out.push((*at, mul(way, 1.0 / far)));
+            }
+        }
+        out
+    }
     /// Where it is: its first piece.
     fn place(&self) -> Option<V3> {
         let first = self.doll.bodies.first()?;
@@ -2034,6 +2261,11 @@ mod tests {
             texture: "skin".into(),
             sent: Vec::new(),
             owed: 0.0,
+            full: 0.0,
+            arteries: Vec::new(),
+            trail: Vec::new(),
+            burnt: 0,
+            smokes: 0,
             mouths: Vec::new(),
             pressure: 0.0,
             shown: true,
@@ -2146,9 +2378,55 @@ mod tests {
             texture: String::new(),
             sent: Vec::new(),
             owed: 0.0,
+            full: 0.0,
+            arteries: Vec::new(),
+            trail: Vec::new(),
+            burnt: 0,
+            smokes: 0,
             pressure: 0.0,
             shown: true,
         }
+    }
+    #[test]
+    fn an_open_body_that_slides_leaves_marks_along_its_way() {
+        let mut l = halved();
+        assert!(l.slides(1.0 / 16.0).is_empty(), "it starts where it is");
+        let mut marks = Vec::new();
+        for _ in 0..20 {
+            l.doll.bodies.iter_mut().for_each(|b| b.pose.p[0] += 0.1);
+            marks.extend(l.slides(1.0 / 16.0));
+        }
+        assert!((8..=40).contains(&marks.len()), "{}", marks.len());
+        assert!(marks.iter().all(|m| m.1[0] > 0.99 && m.0[0] > 9.0));
+        // One flung or picked up leaves none.
+        l.doll.bodies.iter_mut().for_each(|b| b.pose.p[0] += 5.0);
+        assert!(l.slides(1.0 / 16.0).is_empty());
+    }
+    #[test]
+    fn fire_blackens_and_bleeding_pales() {
+        let mut l = halved();
+        assert_eq!(l.aged().tint(Paint::Skin), 0xFF_FFFF);
+        l.burnt = 255;
+        assert_eq!(l.aged().tint(Paint::Skin), 0x30_2622);
+        assert_eq!(l.aged().cloth(), 0x38_302C);
+        let pale = Aged { burnt: 0.0, pale: 1.0 };
+        assert_eq!(pale.tint(Paint::Skin), 0xCC_D4D8);
+        // A zombie has little colour to lose.
+        (l.burnt, l.full) = (0, 100.0);
+        assert_eq!(l.aged(), Aged::default());
+    }
+    #[test]
+    fn a_punch_is_silent_and_torn_flesh_and_bone_are_not() {
+        let mut e = Splash {
+            x: 0.0, y: 0.0, z: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+            ratio: 0.1, class: 1, kind: String::new(), hostile: false, victim: 0,
+            flesh: 0, bone: 0, brain: 0, guts: 0,
+        };
+        assert_eq!(heard(Tissue::Flesh, Class::Blunt, &e), [None, None]);
+        (e.flesh, e.bone) = (20, 4);
+        assert!(heard(Tissue::Flesh, Class::Blade, &e).iter().all(Option::is_some));
+        assert!(heard(Tissue::Bone, Class::Blade, &e)[0].is_none());
+        assert_eq!(heard(Tissue::Metal, Class::Blade, &e), [None, None]);
     }
     #[test]
     fn a_body_in_two_halves_is_joined_by_its_guts() {

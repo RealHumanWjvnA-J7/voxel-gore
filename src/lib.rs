@@ -4,6 +4,7 @@
 //! rest is plain logic with no game in it: which bodies there are ([`model`]), their voxels
 //! ([`voxel`]), what a hit is ([`damage`]) and does ([`carve`]), and how pieces fall
 //! ([`ragdoll`]).
+mod artery;
 mod blood;
 mod carve;
 mod client;
@@ -21,6 +22,7 @@ mod ragdoll;
 mod server;
 mod stain;
 mod state;
+mod tread;
 mod voxel;
 
 use mod_api::*;
@@ -83,6 +85,7 @@ impl Hooks for Mod {
             }
         }
         let _ = self.client.dust.set(r.particle_key("minecraft:dust"));
+        let _ = self.client.smoke.set(r.particle_key("minecraft:smoke"));
         let declared = r.declare_general_entity(
             "remains",
             GeneralEntityCategory::Misc,
@@ -103,7 +106,7 @@ impl Hooks for Mod {
         let client = self.client.clone();
         let mut payloads = r.payload_handlers();
         // A player without the mod still joins; they see vanilla.
-        let mut view = payloads.registrar("4").optional();
+        let mut view = payloads.registrar("5").optional();
         let token = view.play_to_client_typed::<Splash>(
             PayloadId("voxel_gore:splash".into()),
             move |splash, cx| {

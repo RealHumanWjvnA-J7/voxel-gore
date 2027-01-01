@@ -158,6 +158,26 @@ impl Blood {
         self.land(&d, at, n, volume, ground);
     }
 
+    /// A mark drawn out along `along`, half as wide as it is long: a footprint, or what a body
+    /// leaves that is dragged. `wide` is in texels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn streak(&mut self, at: V3, n: V3, along: V3, wide: f64, volume: f64, color: u32, ground: &dyn Ground) {
+        let d = Drop {
+            p: at,
+            before: at,
+            v: mul(add(mul(along, 0.9), mul(n, -0.44)), 0.05),
+            size: wide / SIDE,
+            color,
+            light: 1.0,
+            lamps: [15; 2],
+            stains: true,
+            small: true,
+            cloud: false,
+            age: 0,
+        };
+        self.land(&d, at, n, volume, ground);
+    }
+
     /// One tick.
     pub fn tick(&mut self, keep_films: bool, ground: &dyn Ground, rng: &mut Rng) {
         if !keep_films && !self.films.is_empty() {

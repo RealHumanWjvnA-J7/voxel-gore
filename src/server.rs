@@ -9,7 +9,7 @@ use crate::cut::{Blow, Body, cut};
 use crate::damage::{Class, HitInfo, Wound};
 use crate::dress::{Worn, worn};
 use crate::math::{Rng, V3, add, finite, len, looking, mul, norm_or, sub};
-use crate::model::{Role, SPECIES, category, species_index};
+use crate::model::{Role, SPECIES, Tissue, category, species_index};
 use crate::nerve::Life;
 use crate::ragdoll::{Assembly, Ragdoll, Stand, Walker, assemble};
 use crate::state::{
@@ -105,6 +105,8 @@ struct Lying {
     held: Option<EntityRef>,
     /// Someone walks into it.
     shoved: bool,
+    /// How charred it is, 255 at most.
+    burnt: u8,
 }
 
 #[derive(Default)]
@@ -345,6 +347,44 @@ fn baby(host: &dyn ServerHost, e: EntityRef) -> bool {
     host.living(e).and_then(|l| l.baby(host)) == Some(true)
 }
 
+/// Ratio from which a deadly fall bursts the body, and a blunt blow crushes what it meets.
+const BURSTS: f64 = 1.5;
+const CRUSHES: f64 = 0.8;
+/// What a deadly hit far harder than it had to be does.
+fn overkill(wound: Wound, ratio: f64, damage_type: &str) -> (Wound, f64) {
+    let falls = matches!(damage_type, "minecraft:fall" | "minecraft:fly_into_wall");
+    let heavy = matches!(damage_type, "minecraft:falling_anvil" | "minecraft:falling_block");
+    if falls && ratio >= BURSTS {
+        // As from a blast under it that doesn't throw it far. The longer the fall the less holds.
+        return (Wound { impulse: 3.0, ..Wound::new(Class::Blast) }, (ratio / 3.0).min(1.5));
+    }
+    if wound.class == Class::Blunt && !falls && (heavy || ratio >= CRUSHES) {
+        return (Wound { depth: wound.depth * 1.8, ..wound }, ratio.max(CRUSHES));
+    }
+    (wound, ratio)
+}
+/// How charred a body is that died of this, 255 being black all over.
+fn charred(damage_type: &str) -> u8 {
+    match damage_type.trim_start_matches("minecraft:") {
+        "lava" => 220,
+        "in_fire" | "on_fire" | "fireball" | "unattributed_fireball" => 170,
+        "lightning_bolt" => 150,
+        "hot_floor" | "campfire" => 110,
+        t if t.contains("explosion") || t == "fireworks" => 50,
+        _ => 0,
+    }
+}
+/// What fire does nothing to.
+fn fireproof(species: usize) -> bool {
+    let s = &SPECIES[species];
+    let nether = ["zombified_piglin", "wither_skeleton", "zoglin"];
+    s.tissue == Tissue::Metal || nether.iter().any(|n| s.kind.trim_start_matches("minecraft:") == *n)
+}
+/// Ticks between two looks at whether a body burns, and how much it chars by then.
+const SINGE_EVERY: u64 = 10;
+const SINGES: u8 = 14;
+const MELTS: u8 = 50;
+
 /// A hit's line through the world.
 struct Line {
     from: V3,
@@ -505,6 +545,10 @@ impl World {
             return None;
         }
         let ratio = f64::from(hit.damage) / f64::from(hit.max_health.max(1.0)) * config.severity;
+        let (wound, ratio) = match lethal && config.burst {
+            true => overkill(wound, ratio, &hit.damage_type),
+            false => (wound, ratio),
+        };
         let feet = e.position(host)?;
         let height = e.dimensions(host).map_or(1.8, |d| d[1]);
         let level = e.level(host)?;
@@ -628,7 +672,9 @@ impl World {
             worn: worn(host, of),
         };
         let up = add(mul(push, 0.6), [0.0, 2.0, 0.0]);
-        self.lay(host, config, level, remains, |d| {
+        let burns = of.is_on_fire(host) == Some(true) && !fireproof(layout.species);
+        let burnt = if burns && config.burn_bodies { 90 } else { 0 };
+        self.lay(host, config, level, remains, burnt, |d| {
             d.strike(add(at, [0.05, 0.1, 0.0]), up, 0.0);
         });
     }
@@ -694,7 +740,12 @@ impl World {
             worn: death.worn.clone(),
         };
         let blast = death.damage_type.contains("explosion");
-        self.lay(host, config, level, remains, |d| match blow {
+        let burns = e.is_on_fire(host) == Some(true);
+        let burnt = match config.burn_bodies && !fireproof(species) {
+            true => charred(&death.damage_type).max(if burns { 90 } else { 0 }),
+            false => 0,
+        };
+        self.lay(host, config, level, remains, burnt, |d| match blow {
             Some((at, push)) => d.strike(at, push, if blast { 5.0 } else { 0.0 }),
             // Nothing struck it: it drops where it stands, a little off balance.
             None => d.strike([0.05, 1.0, 0.03], [0.3, 0.0, 0.4], 0.0),
@@ -708,6 +759,7 @@ impl World {
         config: &Config,
         level: LevelRef,
         remains: Remains,
+        burnt: u8,
         start: impl FnOnce(&mut Ragdoll),
     ) {
         if config.max_bodies == 0 || config.chunk_seconds == 0 {
@@ -730,10 +782,9 @@ impl World {
         entity.set_saved(host, false);
         entity.set_render_bounding_box(host, Some([[-4.0; 3], [4.0; 3]]));
         let holder = Holder::Entity(entity.id());
+        let first = Motion { burnt, ..Motion::of(Phase::Moving, &doll) };
         let sent = REMAINS.set(host, holder, remains.encode()).is_ok()
-            && MOTION
-                .set(host, holder, Motion::of(Phase::Moving, &doll).encode())
-                .is_ok();
+            && MOTION.set(host, holder, first.encode()).is_ok();
         if !sent {
             entity.discard(host);
             return;
@@ -747,6 +798,7 @@ impl World {
             age: 0,
             held: None,
             shoved: false,
+            burnt,
         });
     }
 
@@ -1007,12 +1059,16 @@ impl World {
     }
 
     fn move_remains(&mut self, host: &mut dyn ServerHost, config: &Config) {
+        let now = self.tick;
         self.lying.retain_mut(|l| {
             // Its chunk went, or something took it away.
             if l.entity.position(host).is_none() {
                 return false;
             }
             l.age += 1;
+            if config.burn_bodies && (now + u64::from(l.entity.id())).is_multiple_of(SINGE_EVERY) {
+                l.singe(host);
+            }
             match l.phase {
                 Phase::Moving => {
                     if !step(host, l.level, l.remains.origin, &mut l.doll) {
@@ -1215,6 +1271,35 @@ impl Lying {
         let first = self.doll.bodies.first()?;
         Some(add(self.remains.origin, first.pose.p))
     }
+    /// Chars it where it lies in fire or lava, which takes it once nothing is left to char.
+    fn singe(&mut self, host: &mut dyn ServerHost) {
+        if self.phase == Phase::Sinking || fireproof(self.remains.layout.species) {
+            return;
+        }
+        let bodies = &self.doll.bodies;
+        let (mut fire, mut lava) = (false, false);
+        // Its first, middle and last piece stand for all of it.
+        for b in [0, bodies.len() / 2, bodies.len().saturating_sub(1)].iter().filter_map(|i| bodies.get(*i)) {
+            let at = add(self.remains.origin, b.pose.p).map(|v| v.floor() as i32);
+            match self.level.block(host, at).map(|k| k.id(host)).as_deref() {
+                Some("minecraft:fire" | "minecraft:soul_fire") => fire = true,
+                Some("minecraft:lava") => lava = true,
+                _ => {}
+            }
+        }
+        if !(fire || lava) {
+            return;
+        }
+        if self.burnt < 255 {
+            self.burnt = self.burnt.saturating_add(if lava { MELTS } else { SINGES });
+        } else if lava {
+            (self.held, self.doll.hold) = (None, None);
+            (self.phase, self.age) = (Phase::Sinking, 0);
+        } else {
+            return;
+        }
+        self.tell(host);
+    }
     fn let_go(&mut self, host: &mut dyn ServerHost) {
         (self.held, self.doll.hold) = (None, None);
         self.tell(host);
@@ -1292,7 +1377,7 @@ impl Lying {
         true
     }
     fn tell(&self, host: &mut dyn ServerHost) {
-        let mut frame = Motion::of(self.phase, &self.doll);
+        let mut frame = Motion { burnt: self.burnt, ..Motion::of(self.phase, &self.doll) };
         if let (Some(e), Some(h)) = (self.held, self.doll.hold) {
             frame.held = Some((e.id(), h.piece as u8, h.at));
         }
@@ -1448,6 +1533,49 @@ mod tests {
         assert_eq!(BodyState::decode(layout.species, &bytes).unwrap().1, state);
         WOUNDS.remove(host, at).unwrap();
         assert_eq!(WOUNDS.get_existing(host, at), Ok(None));
+    }
+    #[test]
+    fn only_what_was_far_harder_than_it_had_to_be_bursts_or_crushes() {
+        let blunt = Wound::new(Class::Blunt);
+        // A fist, a fall that only just kills, and a sword stay what they are.
+        assert_eq!(overkill(blunt, 0.05, "minecraft:player_attack"), (blunt, 0.05));
+        assert_eq!(overkill(blunt, 1.1, "minecraft:fall"), (blunt, 1.1));
+        let blade = Wound::new(Class::Blade);
+        assert_eq!(overkill(blade, 3.0, "minecraft:player_attack"), (blade, 3.0));
+        let (fell, ratio) = overkill(blunt, 3.0, "minecraft:fall");
+        assert_eq!((fell.class, ratio), (Class::Blast, 1.0));
+        assert!(fell.impulse < 5.0);
+        assert!(overkill(blunt, 0.4, "minecraft:falling_anvil").0.depth > blunt.depth);
+        assert!(overkill(blunt, 1.0, "minecraft:mob_attack").0.depth > blunt.depth);
+    }
+    #[test]
+    fn a_very_long_fall_tears_a_body_apart_and_an_anvil_crushes_its_head() {
+        let layout = Layout::of(species_index("minecraft:player").unwrap(), 1);
+        let limits = Limits { dismember: true, hang_chance: 0.0, max_voxels: 100_000 };
+        let hit = |ratio: f64, kind: &str, from: V3, dir: V3| {
+            let (wound, ratio) = overkill(Wound::new(Class::Blunt), ratio, kind);
+            let mut state = BodyState::whole(layout);
+            let hit = Hit { wound, from, dir, ratio, seed: 5, lethal: true };
+            carve::carve(layout, &mut state, &hit, &limits).unwrap();
+            state
+        };
+        // A model's y goes down.
+        let limbs = |s: &BodyState| (2..6).filter(|i| !s.works(layout, *i)).count();
+        let fell = hit(4.5, "minecraft:fall", [1.0, 60.0, 0.5], [0.0, -1.0, 0.0]);
+        assert!(limbs(&fell) >= 3, "{}", limbs(&fell));
+        let short = hit(1.1, "minecraft:fall", [1.0, 60.0, 0.5], [0.0, -1.0, 0.0]);
+        assert!(short.gone() * 3 < fell.gone(), "{} {}", short.gone(), fell.gone());
+        let down = |kind| hit(0.8, kind, [0.5, -40.0, 0.5], [0.0, 1.0, 0.0]).parts[1].gone.count();
+        assert!(down("minecraft:falling_anvil") > 60, "{}", down("minecraft:falling_anvil"));
+    }
+    #[test]
+    fn what_burns_to_death_is_charred_and_what_is_fireproof_is_not() {
+        assert!(charred("minecraft:lava") > charred("minecraft:on_fire"));
+        assert_eq!(charred("minecraft:arrow"), 0);
+        assert!(charred("minecraft:player_explosion") > 0);
+        let proof = |kind: &str| fireproof(species_index(kind).unwrap());
+        assert!(proof("minecraft:iron_golem") && proof("minecraft:zombified_piglin"));
+        assert!(!proof("minecraft:cow") && !proof("minecraft:zombie"));
     }
     #[test]
     fn what_is_gone_by_the_ticks_end_is_let_go() {
