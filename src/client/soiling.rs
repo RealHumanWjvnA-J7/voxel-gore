@@ -44,7 +44,6 @@ impl Scene {
         let around = |by: f64| at.map(|v| v + by);
         let near = level.entities_in(host, around(-reach), around(reach)).unwrap_or_default();
         let target = |e: mod_api::EntityRef| {
-            host.living(e)?;
             let species = species_index(&e.kind(host)?.id(host)).filter(|s| !SPECIES[*s].loose)?;
             let (feet, [low, high]) = (e.position(host)?, e.bounding_box(host)?);
             let seen = self.wounds.get(&e.id()).and_then(|w| w.seen.as_ref()).map(|s| s.0);
@@ -190,7 +189,9 @@ impl Scene {
         let Self { soiled, wounds, .. } = self;
         for (id, (species, s)) in soiled.iter_mut().filter(|s| s.1.1.stale).take(ANEW) {
             let living = host.entity(*id).and_then(|e| host.living(e));
-            let has = |slot| living.is_some_and(|l| l.equipment(host, slot).is_some());
+            // Of others than this player a client knows only what their wounds tell.
+            let shown = wounds.get(id).map_or(0, |w| w.clothed.len());
+            let has = |slot| shown > 0 || living.is_some_and(|l| l.equipment(host, slot).is_some());
             let [head, chest, legs, feet] =
                 [EquipmentSlot::Head, EquipmentSlot::Chest, EquipmentSlot::Legs, EquipmentSlot::Feet].map(has);
             let worn = |r: Role| match r {

@@ -37,6 +37,12 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   and slides down. An opened belly lets its guts hang out, and a body cut in two is held together by them until they tear.
 - **Bodies can be moved.** Walk into a body or a chunk and it is shoved along. Look at one and press **N** to pick it up by
   the part you look at: the rest dangles. Press N again to put it down. The key is under Options > Controls.
+- **Clothes rip.** Robes, wool and leather tear in rags about a wound, metal has the wound's own hole, and scraps flutter off.
+  On the living too: armour is drawn by this mod on the parts that are wounded.
+- **Hats come off.** A knock on the head throws a villager's or a witch's hat. Most hats, and some helmets, leave the dead as they
+  fall. They tumble, come to rest, and roll when you walk into them.
+- **Organs fall out.** A heart, a lung, the liver or the brain that has lost most of what held it drops out, slaps down, bleeds
+  where it lies, and can be kicked about.
 - **The dead keep their clothes.** Armour, wool, robes, hats, horns, saddles and held items stay on the body, move with
   the limb that wore them and are cut where it is cut.
 - **The dead can be cut up.** Blades, arrows, bullets and blasts go on carving bodies on the ground, and take pieces off.
@@ -53,7 +59,7 @@ What the API gives and what it doesn't is in [docs/FINDINGS.md](docs/FINDINGS.md
   or a blast leaves no time to stand.
 - **Knocked down, and up again.** A mob that can't stay up falls alive. It reels first, lies, pushes itself up on its arms and
   gets its feet under it. Sometimes its strength gives out half way and it tries again; sometimes it stands, sways, and is the mob
-  it was. Hit it while it lies and it dies there. The dying try too, and now and then stand for a moment.
+  it was. Some never try, and some give up after a try or two: the worse they are, the more. Hit it while it lies and it dies there. The dying try too, and now and then stand for a moment.
 - **Slimes** are clear jelly around a core: hits tear holes in them, green goo runs out, and they fall into lumps. Magma cubes
   bleed fire and break into glowing rock once dead.
 - **Consequences.** Lost legs slow you, and a player without legs crawls. Losing the main arm drops what it held and
@@ -150,6 +156,7 @@ Every mob has them. Look at one within 20 blocks and the panel shows them; **U**
 | Heart Rate | Fast in small creatures. It races with fear, pain and lost blood, and fails when too little is left |
 | Brain, Spine, Heart, Organ Condition | Read off the voxels that are left. Bruised ones count half |
 | Pain, Panic | Rise with hits and ebb. Seeing others hurt frightens |
+| Action | What it is at: eating, farming, working, wandering, hunting, shooting, fleeing, bleeding out and 34 more. Most mobs' own goals tell; for those with a brain instead (villagers, piglins) it goes by the hour, their work and how they move |
 | Mood | Calm, happy (tame or young), worried, scared, panicked, angry (it hunts), hurting, sad or PTSD (it saw others die), unconscious. The undead are hungry, skeletons and golems mindless |
 
 For mobs of the two tables below, except slimes and golems, **weapons no longer kill by health**:
@@ -216,10 +223,13 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **Loose bodies** (horses and the others of the second table) that lost a limb don't get up: the game can't draw them without it.
 - **A lost arm** drops its item once. The API can't stop a player from selecting another.
 - **Pieces** don't collide with each other or with entities. `simple` has no joints, and doesn't pretend to.
-- **Armour** goes with a lost limb as a whole slot: losing one arm hides the chestplate.
+- **Torn armour** on the living shows no trims, and leaves out a limb that hangs. What sheep, drowned, strays and bogged wear over
+  their skin isn't torn while they live: the game gives no way to hide it.
+- **A hat that fell** is drawn along with whoever lost it, so it isn't seen while they are out of sight. It is only for the eye:
+  a helmet's item drops, or doesn't, as the game has it.
 - **Looks.** Armour trims, players' capes, the clothes of babies and guns in hand are not drawn on bodies. What a creature
   drops as it dies is seen on its body too. Wounded living pigs, cows and chickens show the
-  temperate texture (dead ones their own); villagers, sheep and the undead lose overlays such as clothes and wool on that part.
+  temperate texture (dead ones their own); sheep and the undead lose overlays such as wool on that part.
 - **X-ray.** Villagers, sheep, drowned, strays, bogged, zombie villagers and wolves wear a layer that mods can't make clear, so only
   their insides are drawn, moved by this mod's own walk. Babies are left as they are.
 - **Blood on a held thing** tints all of it, and only swords, axes, other tools and maces. Creatures of the second table get none
@@ -229,7 +239,7 @@ To add an adapter, implement `GunAdapter` in `src/damage.rs` and list it in `Rul
 - **A wounded slime** is drawn by this mod, without the game's wobble.
 - **Bits and guts** are each player's own, like blood: two players don't see the same ones.
 - **Fire** on the living leaves no mark until they die, and a body chars evenly, not from where the fire is.
-- **Organs** are only colours and textures by place: losing one does no more than losing flesh.
+- **Organs** have no joints inside the body: they move with it until they fall out.
 
 ## What is kept
 
@@ -292,6 +302,8 @@ cargo horizon-mod build
 | `vitals.rs`, `server/life.rs`, `client/panel.rs` | Vitals, who falls, rises and dies by them, and the panel |
 | `nerve.rs` | What muscles do: stagger, writhe, get up |
 | `client/jelly.rs` | Slimes |
+| `client/hats.rs`, `client/organs.rs`, `dress.rs` | Hats that come off, organs that fall out, clothes and how they tear |
+| `server/doing.rs` | What a mob is at |
 | `config.rs` | Both sets of options |
 
 MIT. Written from scratch: no code, asset or texture of another mod is in it.

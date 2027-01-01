@@ -24,6 +24,33 @@ pub enum Kind {
     Bone,
     Brain,
     Gut,
+    /// Organs, whole: they are heavy and wet, slap down, roll a little and lie.
+    Heart,
+    Lung,
+    Liver,
+    /// A scrap of cloth, which flutters.
+    Cloth,
+    Hat,
+}
+impl Kind {
+    /// What the ground gives back of a blow, and how much of its way along the ground is left.
+    fn bounce(self) -> (f64, f64) {
+        match self {
+            Self::Bone => (0.42, 0.62),
+            Self::Heart | Self::Lung | Self::Liver => (0.16, 0.78),
+            Self::Cloth => (0.0, 0.3),
+            Self::Hat => (0.34, 0.7),
+            _ => (0.22, 0.62),
+        }
+    }
+    /// How much of its weight it falls with, and of its speed the air leaves it in a tick.
+    fn light(self) -> (f64, f64) {
+        match self {
+            Self::Cloth => (0.3, 0.86),
+            Self::Hat => (0.85, 0.97),
+            _ => (1.0, 0.985),
+        }
+    }
 }
 
 /// One bit.
@@ -111,6 +138,27 @@ pub struct Block {
     pub lamps: [u8; 2],
 }
 
+/// A loose thing that bleeds nothing and is drawn by someone else.
+pub struct Loose(Bit);
+impl Loose {
+    pub fn new(kind: Kind, pose: Pose, size: V3, v: V3, spin: V3) -> Self {
+        Self(Bit {
+            kind, pose, before: pose, v, spin, size, color: 0, lamps: [15; 2], age: 0, still: false, stuck: None, wet: 0.0, blood: None,
+        })
+    }
+    pub fn tick(&mut self, ground: &dyn Ground, rng: &mut Rng, now: u32) {
+        self.0.age += 1;
+        self.0.before = self.0.pose;
+        self.0.step(ground, rng, now, &mut Vec::new(), &mut Vec::new());
+    }
+    pub fn at(&self, partial: f64) -> Pose {
+        self.0.before.lerp(&self.0.pose, partial)
+    }
+    pub fn kick(&mut self, low: V3, high: V3, vel: V3) {
+        self.0.kick(low, high, vel);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Gibs {
     bits: Vec<Bit>,
@@ -125,6 +173,28 @@ pub struct Gibs {
 impl Gibs {
     pub fn is_empty(&self) -> bool {
         self.bits.is_empty() && self.strands.is_empty()
+    }
+
+    /// An organ that came loose at `at`, or a scrap of cloth. `v` is how it leaves, in blocks a tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drop(&mut self, kind: Kind, at: V3, size: V3, v: V3, color: u32, blood: Option<u32>, ground: &dyn Ground, rng: &mut Rng) {
+        if self.most == 0 {
+            return;
+        }
+        if self.bits.len() >= self.most {
+            let old = (0..self.bits.len()).max_by_key(|&i| (self.bits[i].still, self.bits[i].age));
+            self.bits.swap_remove(old.unwrap_or(0));
+        }
+        let pose = Pose { p: at, q: Quat::axis_angle(rng.dir(), rng.unit() * 6.0) };
+        let wet = if blood.is_some() { 7.0 } else { 0.0 };
+        self.bits.push(Bit {
+            kind, pose, before: pose, v, spin: mul(rng.dir(), 0.1 + 0.25 * rng.unit()), size, color,
+            lamps: ground.lamps(at), age: 0, still: false, stuck: None, wet, blood,
+        });
+    }
+    /// Somebody who moves at `vel` a tick walks through what lies between `low` and `high`.
+    pub fn kick(&mut self, low: V3, high: V3, vel: V3) {
+        self.bits.iter_mut().for_each(|b| b.kick(low, high, vel));
     }
 
     pub fn burst(&mut self, spill: &Spill, b: &Burst, ground: &dyn Ground, rng: &mut Rng) {
@@ -301,6 +371,22 @@ pub struct Mark {
 }
 
 impl Bit {
+    /// Feet send it rolling.
+    fn kick(&mut self, low: V3, high: V3, vel: V3) {
+        let p = self.pose.p;
+        let reach = self.size.iter().fold(0.0, |m: f64, s| m.max(*s)) * 0.5;
+        let met = (0..3).all(|a| (low[a] - reach..=high[a] + reach).contains(&p[a])) && p[1] < low[1] + 0.6;
+        let speed = len([vel[0], 0.0, vel[2]]);
+        if !met || self.stuck.is_some() || speed < 0.03 || self.age < 6 || len(self.v) > speed {
+            return;
+        }
+        // Out of the way as much as along.
+        let off = sub(p, mul(add(low, high), 0.5));
+        let way = norm_or(add(mul(norm_or([vel[0], 0.0, vel[2]], [0.0; 3]), 1.2), norm_or([off[0], 0.0, off[2]], [0.0; 3])), [1.0, 0.0, 0.0]);
+        self.v = add(mul(way, speed * 1.1), [0.0, 0.05 + speed * 0.25, 0.0]);
+        self.spin = mul(cross([0.0, 1.0, 0.0], way), 0.35);
+        self.still = false;
+    }
     /// How far its middle is off what it lies on.
     fn half(&self, n: V3) -> f64 {
         let n = self.pose.q.unrotate(n);
@@ -352,8 +438,13 @@ impl Bit {
             }
             return;
         }
-        self.v[1] -= FALL;
-        self.v = mul(self.v, 0.985);
+        let (weight, air) = self.kind.light();
+        self.v[1] -= FALL * weight;
+        self.v = mul(self.v, air);
+        if self.kind == Kind::Cloth {
+            let sway = (f64::from(self.age) * 0.45 + self.size[0] * 90.0).sin() * 0.012;
+            self.v = add(self.v, self.pose.q.rotate([sway, 0.0, 0.0]));
+        }
         let from = self.pose.p;
         self.pose.q = self.pose.q.nudged(self.spin);
         let to = add(from, self.v);
@@ -397,9 +488,9 @@ impl Bit {
             }
             return;
         }
-        let bounce = if self.kind == Kind::Bone { 0.42 } else { 0.22 };
+        let (bounce, slides) = self.kind.bounce();
         let along = add(self.v, mul(n, hard));
-        self.v = add(mul(along, 0.62), mul(n, hard * bounce));
+        self.v = add(mul(along, slides), mul(n, hard * bounce));
         self.spin = mul(add(self.spin, mul(cross(n, along), 2.0)), 0.55);
         self.pose.p = add(at, mul(n, self.half(n).max(0.01)));
         if n[1] > 0.5 && len(self.v) < 0.06 {
@@ -720,6 +811,35 @@ mod tests {
             let mut sides = 0;
             b.faces([0.0, 5.0, 0.0], |_, _| sides += 1);
             assert_eq!(sides, 3);
+        }
+    }
+    #[test]
+    fn organs_and_hats_come_to_rest_and_feet_send_them_rolling() {
+        let mut rng = Rng(4);
+        for kind in [Kind::Heart, Kind::Lung, Kind::Liver, Kind::Hat, Kind::Cloth] {
+            let size = if kind == Kind::Cloth { [0.1, 0.008, 0.08] } else { [0.3, 0.2, 0.25] };
+            let mut g = Gibs { most: 50, life: 9999, ..Gibs::default() };
+            g.drop(kind, [0.0, 1.6, 0.0], size, [0.08, 0.1, 0.03], 0x80_2020, Some(0x80_0000), &Room, &mut rng);
+            let (mut marks, mut jets) = (Vec::new(), Vec::new());
+            let mut ticks = 0;
+            while !g.bits[0].still && ticks < 400 {
+                g.tick(&Room, &mut rng, |_| None, &mut marks, &mut jets);
+                ticks += 1;
+            }
+            let p = g.bits[0].pose.p;
+            assert!(g.bits[0].still && (0.0..0.2).contains(&p[1]), "{kind:?} at {p:?} after {ticks}");
+            assert!(!marks.is_empty(), "{kind:?} is wet");
+            // Cloth takes longer down than a liver.
+            assert!(if kind == Kind::Cloth { ticks > 20 } else { ticks < 90 }, "{kind:?} {ticks}");
+            let feet = [[p[0] - 0.7, 0.0, p[2] - 0.3], [p[0] - 0.02, 1.8, p[2] + 0.3]];
+            g.kick(feet[0], feet[1], [0.2, 0.0, 0.0]);
+            (0..60).for_each(|_| g.tick(&Room, &mut rng, |_| None, &mut marks, &mut jets));
+            let now = g.bits[0].pose.p;
+            assert!(now[0] > p[0] + if kind == Kind::Cloth { 0.05 } else { 0.15 } && now[1] > 0.0, "{kind:?} went from {p:?} to {now:?}");
+            // Who stands still kicks nothing.
+            g.kick([now[0] - 0.2, 0.0, now[2] - 0.2], [now[0] + 0.2, 1.8, now[2] + 0.2], [0.0; 3]);
+            (0..40).for_each(|_| g.tick(&Room, &mut rng, |_| None, &mut marks, &mut jets));
+            assert!(g.bits[0].still, "{kind:?}");
         }
     }
 }

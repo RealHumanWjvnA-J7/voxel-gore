@@ -115,7 +115,7 @@ impl Hooks for Mod {
         let client = self.client.clone();
         let mut payloads = r.payload_handlers();
         // A player without the mod still joins; they see vanilla.
-        let mut view = payloads.registrar("6").optional();
+        let mut view = payloads.registrar("7").optional();
         let token = view.play_to_client_typed::<Splash>(
             PayloadId("voxel_gore:splash".into()),
             move |splash, cx| {

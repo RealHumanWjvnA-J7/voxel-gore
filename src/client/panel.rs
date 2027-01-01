@@ -4,7 +4,7 @@
 //! numbers it sends back are all there is to it.
 use super::Scene;
 use crate::math::{V3, len, looking, mul, ray_box, sub};
-use crate::vitals::{Chart, Mood};
+use crate::vitals::{Act, Chart, Mood};
 use mod_api::{ClientHost, ClipBlock, ClipFluid, DrawContext, Text};
 
 /// How far off somebody can be looked at, in blocks.
@@ -13,8 +13,8 @@ const REACH: f64 = 20.0;
 const ASKS: u32 = 5;
 const KEEPS: u32 = 24;
 /// The labels, in order.
-const LABELS: [&str; 10] =
-    ["blood", "loss", "rate", "brain", "spine", "heart", "organs", "pain", "panic", "mood"];
+const LABELS: [&str; 11] =
+    ["blood", "loss", "rate", "brain", "spine", "heart", "organs", "pain", "panic", "mood", "act"];
 
 #[derive(Default)]
 pub struct Panel {
@@ -26,6 +26,7 @@ pub struct Panel {
     /// The words of the labels and moods in the player's language.
     labels: Vec<String>,
     moods: Vec<String>,
+    acts: Vec<String>,
 }
 impl Panel {
     pub fn told(&mut self, chart: Chart) {
@@ -40,6 +41,7 @@ impl Panel {
         let word = |key: String| host.text_string(&Text::translate(&key, Vec::new())).unwrap_or(key);
         self.labels = LABELS.iter().map(|l| word(format!("voxel_gore.vitals.{l}"))).collect();
         self.moods = Mood::ALL.iter().map(|m| word(format!("voxel_gore.mood.{}", m.1))).collect();
+        self.acts = Act::ALL.iter().map(|a| word(format!("voxel_gore.act.{a}"))).collect();
     }
     /// The lines to show: a label, a value and its colour.
     fn lines(&self) -> Vec<(&str, String, u32)> {
@@ -60,6 +62,7 @@ impl Panel {
             feel(c.pain),
             feel(c.panic),
             (self.moods.get(mood).cloned().unwrap_or_default(), Mood::ALL[mood].2 | 0xFF00_0000),
+            (self.acts.get(usize::from(c.act)).cloned().unwrap_or_default(), 0xFFE8_E2C8),
         ];
         self.labels.iter().zip(values).map(|(l, (v, color))| (l.as_str(), v, color)).collect()
     }
@@ -99,7 +102,7 @@ impl Scene {
         let dir = looking(me.entity().rotation(host)?);
         let to = crate::math::add(eye, mul(dir, REACH));
         let wall = level
-            .clip(host, eye, to, ClipBlock::Outline, ClipFluid::None)
+            .clip(host, eye, to, ClipBlock::Collider, ClipFluid::None)
             .filter(|h| !h.miss)
             .map_or(REACH, |h| len(sub(h.location, eye)) + 0.2);
         let (low, high): (V3, V3) = (std::array::from_fn(|a| eye[a].min(to[a]) - 1.0), std::array::from_fn(|a| eye[a].max(to[a]) + 1.0));
@@ -117,7 +120,7 @@ impl Scene {
         }
         for e in level.entities_in(host, low, high).unwrap_or_default() {
             if e != me.entity()
-                && host.living(e).is_some()
+                && super::lives(host, e)
                 && let Some([lo, hi]) = e.bounding_box(host)
                 && let Some((near, _)) = ray_box(eye, dir, lo.map(|v| v - 0.1), hi.map(|v| v + 0.1))
             {
@@ -164,16 +167,20 @@ mod tests {
     fn it_shows_what_it_was_told_of_whom_it_asked() {
         let mut p = Panel { labels: LABELS.iter().map(|l| (*l).to_owned()).collect(), ..Panel::default() };
         p.moods = Mood::ALL.iter().map(|m| m.1.to_owned()).collect();
+        p.acts = Act::ALL.iter().map(|a| (*a).to_owned()).collect();
         let v = Vitals::new(Sort::Alive, 0.6, 1.95);
         p.told(v.chart(7, Doing::default()));
         assert!(p.lines().is_empty(), "nobody asked");
         p.of = Some((7, "Cow".into()));
         p.told(v.chart(7, Doing::default()));
         let lines = p.lines();
-        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.len(), 11);
         assert!(lines[0].1.ends_with("/4984 ml") && lines[0].1.starts_with("4984"), "{}", lines[0].1);
         assert_eq!((lines[1].1.as_str(), lines[2].1.as_str()), ("0.000 ml/s", "72"));
         assert_eq!((lines[3].1.as_str(), lines[7].1.as_str(), lines[9].1.as_str()), ("100%", "0.00%", "calm"));
+        assert_eq!(lines[10].1, "idle");
+        p.told(v.chart(7, Doing { act: Act::GettingUp, ..Doing::default() }));
+        assert_eq!(p.lines()[10].1, "getting_up");
     }
     #[test]
     fn green_is_well_and_red_is_not() {

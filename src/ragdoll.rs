@@ -276,7 +276,7 @@ pub struct Stand {
     pub vel: V3,
 }
 impl Stand {
-    fn turn(&self) -> Quat {
+    pub fn turn(&self) -> Quat {
         crate::model::yaw_turn(self.yaw).then_local(crate::model::model_turn())
     }
     /// A place in the model frame, from the entity's feet, in blocks.
@@ -383,6 +383,10 @@ impl Ragdoll {
         }
     }
 
+    /// Whether it is on its way up.
+    pub fn rising(&self) -> bool {
+        self.nerves.as_ref().is_some_and(|n| n.rising(self.lived))
+    }
     /// Gives it the nerves of a body that has just died, or has lived on for `lived` ticks.
     pub fn enliven(&mut self, nerves: Option<Nerves>, lived: u32) {
         (self.nerves, self.lived) = (nerves, lived);

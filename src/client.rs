@@ -7,7 +7,7 @@ use crate::artery::{self, Artery, Mouth};
 use crate::blood::{Blood, Jet, bright, shade};
 use crate::config::{Client as Looks, HOST_DOUBLE, HOST_LIMP};
 use crate::damage::Class;
-use crate::dress::{Outfit, Wardrobe, ends};
+use crate::dress::{Outfit, Side, Wardrobe, Wearer, Which, Worn, ends, hatted};
 use crate::gibs::{Block, Burst, Cord, Gibs, Hook, Kind, Mark, Spill, along};
 use crate::math::{Pose, Quat, Rng, V3, add, any_perp, cross, len, looking, mul, norm_or, sub};
 use crate::mesh::{Paint, Quad, Skin, build, painted, skin_near, skin_of};
@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::ragdoll::{Hold, Ragdoll, Stand};
 use crate::stain::{Ground, Spot, Wet};
-use crate::state::{MOTION, Motion, Phase, REMAINS, Remains, SINK_TICKS, Splash, WOUNDS};
+use crate::state::{MOTION, Motion, Phase, REMAINS, Remains, SINK_TICKS, Splash, WORN, WOUNDS, decode_worn};
 use crate::rig::{Placed, drawn};
 use crate::soil::{Grime, Soil};
 use crate::tread::Treads;
@@ -34,7 +34,9 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+mod hats;
 mod jelly;
+mod organs;
 mod panel;
 mod rigs;
 mod soiling;
@@ -57,21 +59,23 @@ const GUTS_WAIT: u32 = 14;
 /// The strands of gut there are at most.
 const STRANDS: usize = 24;
 /// The models of the bits, and of a drop.
-pub const MODELS: [&str; 5] = [
+pub const MODELS: [&str; 6] = [
     "voxel_gore:bit/flesh",
     "voxel_gore:bit/bone",
     "voxel_gore:bit/brain",
     "voxel_gore:bit/gut",
     "voxel_gore:bit/drop",
+    "voxel_gore:bit/cloth",
 ];
 const DROP: usize = 4;
+const CLOTH: usize = 5;
 /// The most places a body bleeds from.
 const MOUTHS: usize = 16;
 /// Volume a body lets out where it lies, for each of its voxels, and at most: blood's own measure,
 /// texels of a floor one deep. And the share of what is left that comes in a tick.
-const OWED: f64 = 0.3;
-const OWED_MOST: f64 = 520.0;
-const SEEPS: f64 = 0.012;
+const OWED: f64 = 0.55;
+const OWED_MOST: f64 = 1100.0;
+const SEEPS: f64 = 0.007;
 /// What a wound leaves of it on the ground at each mark as it slides.
 const DRAGS: f64 = 1.3;
 /// Charred past this a body bleeds no more.
@@ -111,6 +115,11 @@ struct Wounds {
     /// bone, and its faces and texture.
     hides: Vec<String>,
     extras: Vec<(usize, ModelPart, String)>,
+    /// Clothes painted on the skin of the parts drawn here, and the armour this mod draws in place of
+    /// the game's, with the slots it was in.
+    clothes: Vec<(usize, Outfit)>,
+    gear: Vec<(usize, Outfit)>,
+    clothed: Vec<EquipmentRenderSlot>,
     inner: Option<Arc<xray::Inner>>,
     texture: String,
     parts: Vec<PartMesh>,
@@ -199,6 +208,13 @@ struct Scene {
     quiet: u32,
     now: u32,
     gibs: Gibs,
+    /// Organs about to fall out.
+    falls: Vec<organs::Falls>,
+    /// Hats that came off, by whose they were, and who goes without one.
+    hats: HashMap<u32, hats::Hat>,
+    bare: std::collections::HashSet<u32>,
+    /// Who was struck of late: when, and which way.
+    struck: HashMap<u32, (u32, V3)>,
     /// Guts to come: whose, where they were hit, how many strands, and the ticks left to find them.
     guts: Vec<(u32, V3, usize, u32)>,
     /// Trunks in two halves, by their remains, with a wound on each.
@@ -218,7 +234,7 @@ struct Scene {
 #[derive(Clone, Copy, Default)]
 struct Tools {
     sheet: Option<RenderPipelineRef>,
-    models: Option<[ModelRef; 5]>,
+    models: Option<[ModelRef; 6]>,
     jelly: Option<mod_api::RenderTypeRef>,
 }
 
@@ -404,6 +420,8 @@ impl Client {
         );
         let share = f64::from(e.ratio.clamp(0.0, 1.5));
         let class = Class::from_u8(e.class);
+        let now = s.now;
+        s.struck.insert(e.victim as u32, (now, dir));
         let count = (looks.particles * sprays(class, share, e.broke())).min(DROPS_MAX);
         // Along the blow, and back out of where it went in: a round mostly leaves behind the
         // body, a blade throws blood back and to the sides, a blast all ways.
@@ -497,6 +515,17 @@ impl Client {
         for (puff, at) in mist {
             host.add_particle(&puff, at, [0.0; 3]);
         }
+        // Scraps of what it wore.
+        let cuts = matches!(class, Class::Blade | Class::Ballistic | Class::Blast | Class::Pierce);
+        if e.broke() && e.brain == 0 && cuts && looks.gibs > 0.0 && let Some(color) = garment(&e.kind) {
+            let ground = Here::new(host, level, &looks);
+            for _ in 0..((0.6 + 3.0 * share) * looks.gibs.min(2.0) + rng.unit()) as usize {
+                let size = [0.05 + 0.07 * rng.unit(), 0.008, 0.04 + 0.06 * rng.unit()];
+                let v = add(mul(dir, 0.08 + 0.12 * rng.unit()), add(mul(rng.dir(), 0.09), [0.0, 0.07, 0.0]));
+                let from = add(at, mul(dir, -0.35));
+                s.gibs.drop(Kind::Cloth, from, size, v, crate::blood::shade(color, 0.8 + 0.35 * rng.unit() as f32), None, &ground, &mut rng);
+            }
+        }
         // An opened belly lets its guts out, where the wound turns out to be.
         if e.guts >= 6 && looks.guts && looks.gibs > 0.0 && tissue.bleeds() {
             let strands = (f64::from(e.guts) / 22.0).ceil().min(3.0) as usize;
@@ -578,7 +607,7 @@ impl Client {
             }
         }
 
-        let mut boxes: [Vec<ModelInstance>; 5] = Default::default();
+        let mut boxes: [Vec<ModelInstance>; 6] = Default::default();
         let models = s.tools.models;
         s.blood.streaks(eye, partial, far, |d| {
             if models.is_none() || d.alpha < 0xFF {
@@ -608,6 +637,8 @@ impl Client {
                 Kind::Bone => 1,
                 Kind::Brain => 2,
                 Kind::Gut => 3,
+                Kind::Cloth => CLOTH,
+                Kind::Heart | Kind::Lung | Kind::Liver | Kind::Hat => 0,
             };
             boxes[kind].push(instance(&b));
         });
@@ -639,6 +670,12 @@ impl Client {
         let lies = |l: &Lying| l.shown && l.remains.victim == e.id && (l.living || e.death_time > 0);
         if s.lying.values().any(lies) {
             return true;
+        }
+        if s.hats.contains_key(&e.id) {
+            let at = draw.entity_transform().map(|t| t.position_at(e.partial));
+            if let Some(at) = at.or_else(|| host.entity(e.id)?.position(host)) {
+                s.hat(e.id, at, crate::model::yaw_turn(e.body_yaw.into()), e.partial.into(), draw);
+            }
         }
         if s.xrayed(host, e) {
             let Some(species) = species_index(e.kind) else { return false };
@@ -683,6 +720,10 @@ impl Client {
                 equipment.hide(slot, EquipmentRenderPart::Base);
             }
             return;
+        }
+        if let Some(w) = s.wounds.get(&e.id).filter(|w| w.shown && !e.baby && s.fits(e.id, w)) {
+            // Torn, it is drawn with the wounds.
+            w.clothed.iter().for_each(|slot| equipment.hide(*slot, EquipmentRenderPart::Base));
         }
         if let Some(g) = s.grime_of(host, e.id) {
             equipment.tint(EquipmentRenderSlot::MainHand, g.tint());
@@ -764,6 +805,17 @@ impl Client {
                 batches(draw, &m.ready[1], &look);
             }
             draw.pop();
+        }
+        for w in w.iter() {
+            let all = w.clothes.iter().map(|c| (c, e.red)).chain(w.gear.iter().map(|g| (g, false)));
+            for ((part, outfit), red) in all {
+                let Some(at) = places[*part].filter(|p| !p.gone()) else { continue };
+                draw.push();
+                place_scaled(draw, &at);
+                let tint = if red { 0xFF_8080 } else { 0xFF_FFFF };
+                outfit.draw(&SPECIES[species].body.parts[*part], e.id as i32, tint, draw);
+                draw.pop();
+            }
         }
         for (bone, part, texture) in w.iter().flat_map(|w| &w.extras) {
             let Some(at) = s.bone(e.id, *bone).filter(|a| !a.gone()) else { continue };
@@ -847,6 +899,7 @@ impl Client {
         let aged = l.aged();
         let look = Look { texture: &l.texture, plain: species.texture, tissue: species.tissue, red: false, aged };
         let xray = s.xray.on.then_some(l.inner.as_ref()).flatten();
+        s.hat(l.key(id), add(at, [0.0, sink, 0.0]), Quat::IDENTITY, partial, draw);
         for (i, (b, mesh)) in l.doll.bodies.iter().zip(meshes).enumerate() {
             let mut pose = l.before[i].lerp(&b.pose, partial);
             if let Some((p, q)) = l.drift.get(i) {
@@ -987,6 +1040,18 @@ impl EntityRenderLayer for Layer {
     }
 }
 
+/// Whether it is a creature. A client's `living` knows nobody but its own player, so this goes by
+/// the kind.
+fn lives(host: &dyn ClientHost, e: mod_api::EntityRef) -> bool {
+    /// Those the game counts among the things.
+    const MORE: [&str; 5] = ["player", "villager", "iron_golem", "snow_golem", "copper_golem"];
+    let Some(kind) = e.kind(host) else { return false };
+    let id = kind.id(host);
+    species_index(&id).is_some()
+        || MORE.contains(&id.trim_start_matches("minecraft:"))
+        || kind.category(host).is_some_and(|c| c != MobCategory::Misc)
+}
+
 fn rgb(c: u32) -> [f32; 3] {
     [c >> 16, c >> 8, c].map(|v| (v & 255) as f32 / 255.0)
 }
@@ -1076,6 +1141,22 @@ fn soft(tissue: Tissue) -> (u32, u32) {
         _ => (0xDC_A7A4, 0xCB_8078),
     }
 }
+/// The colour of the clothes, or the wool, a kind is dressed in by nature.
+fn garment(kind: &str) -> Option<u32> {
+    Some(match kind.trim_start_matches("minecraft:") {
+        "villager" | "wandering_trader" => 0x6E_4E3C,
+        "zombie_villager" => 0x54_5A3C,
+        "witch" => 0x46_3256,
+        "pillager" | "vindicator" => 0x50_5456,
+        "evoker" | "illusioner" => 0x36_3446,
+        "zombie" => 0x2E_8C8C,
+        "drowned" => 0x46_7A74,
+        "husk" => 0x9C_8A5E,
+        "stray" | "bogged" => 0x6A_7470,
+        "sheep" => 0xE4_E4E0,
+        _ => return None,
+    })
+}
 /// How much blood a hit worth `share` of a full health throws, for one that is worth all of it.
 /// A fist or a fall that doesn't break the skin draws none.
 fn sprays(class: Class, share: f64, broke: bool) -> f64 {
@@ -1112,15 +1193,26 @@ fn main_layer(species: usize, slim: bool) -> &'static str {
     if slim { "minecraft:player_slim#main" } else { SPECIES[species].layer }
 }
 /// A piece's own skin a hair outside itself, for what is painted over it.
-fn film(quads: &[Quad]) -> Option<ModelPart> {
-    let mut skin: Vec<Quad> = quads.iter().filter(|q| q.paint == Paint::Skin).copied().collect();
-    for q in &mut skin {
-        q.hurt = false;
+fn film(quads: &[Quad]) -> Vec<Side> {
+    let side = |q: &Quad| {
         let n = cross(sub(q.corners[1], q.corners[0]), sub(q.corners[2], q.corners[1]));
         let n = mul(norm_or(n, [0.0; 3]), 0.03);
-        q.corners = q.corners.map(|c| add(c, n));
+        let [u0, v0, u1, v1] = q.uv.map(|t| t / 16.0);
+        (q.corners.map(|c| add(c, n)), [[u0, v0], [u0, v1], [u1, v1], [u1, v0]])
+    };
+    quads.iter().filter(|q| q.paint == Paint::Skin).map(side).collect()
+}
+/// What a body has of each part, over all the pieces that part is in.
+fn held_by(parts: &crate::ragdoll::Assembly) -> Vec<(usize, Bits)> {
+    let mut out: Vec<(usize, Bits)> = Vec::new();
+    for f in &parts.pieces {
+        let part = usize::from(f.part);
+        match out.iter_mut().find(|o| o.0 == part) {
+            Some((_, all)) => f.keep.ones().for_each(|i| all.set(i, true)),
+            None => out.push((part, f.keep.clone())),
+        }
     }
-    ready(&skin).pop().map(|b| b.part)
+    out
 }
 /// Sorts quads by their look, so that each is drawn in one go.
 fn ready(quads: &[Quad]) -> Vec<Batch> {
@@ -1283,7 +1375,7 @@ impl Scene {
             let (low, high) = (eye.map(|v| v - xray::REACH), eye.map(|v| v + xray::REACH));
             for e in level.entities_in(host, low, high).unwrap_or_default() {
                 let species = e.kind(host).and_then(|k| species_index(&k.id(host)));
-                let Some(species) = species.filter(|_| host.living(e).is_some()) else { continue };
+                let Some(species) = species else { continue };
                 self.rigs_of(host, species);
                 self.xray_near.insert(e.id());
             }
@@ -1470,6 +1562,7 @@ impl Scene {
         let Some((layout, state)) = BodyState::decode(species, &bytes) else {
             return true;
         };
+        let clothes = WORN.get_existing(host, holder).ok().flatten().and_then(|b| decode_worn(&b)).unwrap_or_default();
         let (mut texture, mut skin, main) = self.skin(host, species, player, None, false);
         let rigs = self.rigs_of(host, species);
         let (rig, strange) = self.rig_of(id, species);
@@ -1484,13 +1577,17 @@ impl Scene {
             let reshaped = pack.is_none() && self.reshaped(host, species);
             let mut w = wounds(layout, &state, species, texture, &skin, reshaped, pack);
             (w.rig, w.strange) = (rig, strange);
-            // A wounded part keeps the hat, the horns or the sleeve that is a part of its model.
-            for m in w.parts.iter_mut().filter(|m| pack.is_none() && !m.over && m.hanging.is_empty()) {
-                let part = &state.parts[m.part];
-                let left = (0..layout.parts[m.part].len()).filter(|i| !part.gone.get(*i));
-                let ends = ends(layout, m.part, left);
-                let more = self.wardrobe.extras(host, species, main, m.part, &ends);
-                m.ready[0].extend(more.map(|part| Batch { paint: Paint::Skin, hurt: false, part }));
+            self.fall_out_of(id, old.as_ref(), &w);
+            self.uncover(host, id, &w, main, &clothes);
+            let bare = self.bare.contains(&id);
+            if pack.is_none() {
+                // A wounded part keeps the hat, the horns or the sleeve that is a part of its model.
+                for m in w.parts.iter_mut().filter(|m| !m.over && m.hanging.is_empty()) {
+                    let on = Wearer::left(layout, m.part, &state.parts[m.part].gone);
+                    let more = self.wardrobe.extras(host, species, main, &on, bare);
+                    m.ready[0].extend(more.map(|part| Batch { paint: Paint::Skin, hurt: false, part }));
+                }
+                self.clothe(host, &mut w, main, &clothes, bare);
             }
             w.category = category(&kind, hostile);
             // What was already gone when it came into view has bled. A bruise doesn't bleed.
@@ -1525,6 +1622,85 @@ impl Scene {
         true
     }
 
+    /// Organs the newest wounds of a living body let out.
+    fn fall_out_of(&mut self, id: u32, old: Option<&Wounds>, w: &Wounds) {
+        if !self.struck.contains_key(&id) {
+            return;
+        }
+        for (i, p) in w.state.parts.iter().enumerate().filter(|(i, _)| !w.lost[*i]) {
+            let had = |v: usize| old.is_none_or(|o| o.layout.vs != w.layout.vs || !o.state.parts[i].gone.get(v));
+            self.falls_out(id, w.layout, i, had, |v| !p.gone.get(v));
+        }
+    }
+    /// A knock on a living head throws the hat that is its own.
+    fn uncover(&mut self, host: &dyn ClientHost, id: u32, w: &Wounds, main: &str, worn: &[Worn]) {
+        let species = w.species;
+        let head = SPECIES[species].body.parts.iter().position(|p| p.role == Role::Head);
+        let Some(head) = head.filter(|h| hatted(SPECIES[species].kind) && !w.lost[*h] && !self.bare.contains(&id)) else { return };
+        let on = Wearer::left(w.layout, head, &w.state.parts[head].gone);
+        if !self.loses_hat(id, species, on.missing(), true, false) {
+            return;
+        }
+        self.bare.insert(id);
+        let Some((at, scale)) = self.head_of(host, id, species, head).filter(|_| self.struck.contains_key(&id)) else { return };
+        self.throw_hat(host, id, (species, main, &w.texture, worn), on, at, scale);
+    }
+    fn throw_hat(&mut self, host: &dyn ClientHost, key: u32, of: (usize, &str, &str, &[Worn]), on: Wearer, at: Pose, scale: f64) {
+        let (species, main, texture, worn) = of;
+        let head = on.part;
+        let outfit = self.wardrobe.dress(host, species, main, texture, worn, &[on], |_| Vec::new(), true, Which::Hat).pop();
+        let Some(outfit) = outfit.filter(|o| !o.is_empty()) else { return };
+        let mut rng = Rng(self.rng ^ u64::from(key).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let v = self.thrown(key, &mut rng);
+        self.hats.insert(key, hats::Hat::off(outfit, species, head, at, scale, v, &mut rng));
+    }
+    /// Puts on a living body what the game no longer draws where its wounds are: the clothes painted on
+    /// a part this mod draws, and armour with a hole in it.
+    fn clothe(&mut self, host: &dyn ClientHost, w: &mut Wounds, main: &str, worn: &[Worn], bare: bool) {
+        use EquipmentRenderSlot as S;
+        let (species, layout) = (w.species, w.layout);
+        let left = |i: usize| Wearer::left(layout, i, &w.state.parts[i].gone);
+        let own: Vec<Worn> = worn.iter().filter(|l| matches!(l, Worn::Layer { layer, .. } if layer == SPECIES[species].layer)).cloned().collect();
+        let mut clothes = Vec::new();
+        if !own.is_empty() {
+            let parts: Vec<&PartMesh> = w.parts.iter().filter(|m| !m.over && m.hanging.is_empty()).collect();
+            let on: Vec<Wearer> = parts.iter().map(|m| left(m.part)).collect();
+            let which = if bare { Which::Bare } else { Which::All };
+            let all = self.wardrobe.dress(host, species, main, &w.texture, &own, &on, |i| film(&parts[i].quads), true, which);
+            clothes = parts.iter().map(|m| m.part).zip(all).collect();
+            for (_, o) in &mut clothes {
+                // The body's own are drawn with it, and the game draws what grows on it.
+                o.cloths.retain(|c| c.texture != w.texture);
+                o.blocks.clear();
+            }
+        }
+        let parts = SPECIES[species].body.parts;
+        let holed = |is: fn(Role) -> bool| (0..parts.len()).any(|i| is(parts[i].role) && w.state.parts[i].gone.any());
+        let (head, trunk, arms, legs) = (
+            holed(|r| r == Role::Head),
+            holed(|r| r == Role::Torso),
+            holed(|r| matches!(r, Role::Arm(_))),
+            holed(|r| matches!(r, Role::Leg(_))),
+        );
+        let slots = [("helmet", S::Head, head), ("chestplate", S::Chest, trunk || arms), ("leggings", S::Legs, trunk || legs), ("boots", S::Feet, legs)];
+        let (mut gear, mut clothed) = (Vec::new(), Vec::new());
+        let whole: Vec<usize> = (0..parts.len()).filter(|i| !w.lost[*i] && w.state.parts[*i].hang.is_none()).collect();
+        for (name, slot, _) in slots.into_iter().filter(|s| s.2) {
+            let layer = format!("minecraft:player#{name}");
+            let piece: Vec<Worn> = worn.iter().filter(|g| matches!(g, Worn::Gear { layer: l, .. } if *l == layer)).cloned().collect();
+            if piece.is_empty() {
+                continue;
+            }
+            let on: Vec<Wearer> = whole.iter().map(|i| left(*i)).collect();
+            let all = self.wardrobe.dress(host, species, main, "", &piece, &on, |_| Vec::new(), false, Which::All);
+            if all.iter().any(|o| !o.cloths.is_empty()) {
+                clothed.push(slot);
+                gear.extend(whole.iter().copied().zip(all).filter(|(_, o)| !o.cloths.is_empty()));
+            }
+        }
+        (w.clothes, w.gear, w.clothed) = (clothes, gear, clothed);
+    }
+
     fn lie(&mut self, host: &mut dyn ClientHost, id: u32) {
         let holder = Holder::Entity(id);
         let sent = REMAINS.get_existing(host, holder).ok().flatten();
@@ -1540,11 +1716,14 @@ impl Scene {
             l.doll.enliven(l.remains.nerves(&l.doll), lived);
             l.sent.clone_from(&bytes);
         }
+        let mut fallen = None;
         if let Some(l) = self.lying.get_mut(&id)
             && l.sent != bytes
             && let Some(remains) = Remains::decode(&bytes)
         {
             // It was cut. Its poses follow below, in the key frame sent with it.
+            let had = held_by(&l.remains.parts);
+            fallen = Some((had, held_by(&remains.parts), remains.layout));
             l.doll = Ragdoll::new(remains.layout, &remains.parts, &remains.stand);
             l.doll.enliven(remains.nerves(&l.doll), 0);
             l.drift.clear();
@@ -1555,6 +1734,28 @@ impl Scene {
             l.arteries.clear();
             l.trail.clear();
             l.pressure = 0.0;
+        }
+        if !self.lying.contains_key(&id)
+            && let Some(remains) = Remains::decode(&bytes)
+            && self.struck.contains_key(&remains.victim)
+        {
+            // What the last blow let out.
+            let layout = remains.layout;
+            let old = self.wounds.get(&remains.victim).filter(|w| std::ptr::eq(w.layout, layout));
+            let had = |i: usize| match old {
+                Some(w) => Wearer::left(layout, i, &w.state.parts[i].gone).keep.into_owned(),
+                None => Bits::full(layout.parts[i].len()),
+            };
+            let now = held_by(&remains.parts);
+            // One whose head went flying took its brain along.
+            let had = now.iter().map(|(part, _)| (*part, had(*part))).collect();
+            fallen = Some((had, now, layout));
+        }
+        for (part, had) in fallen.iter().flat_map(|f| &f.0) {
+            let (_, has, layout) = fallen.as_ref().expect("it is what is gone through");
+            if let Some((_, has)) = has.iter().find(|h| h.0 == *part) {
+                self.falls_out(id, layout, *part, |v| had.get(v), |v| has.get(v));
+            }
         }
         if let Entry::Vacant(free) = self.lying.entry(id) {
             let Some(remains) = Remains::decode(&bytes) else {
@@ -1612,6 +1813,8 @@ impl Scene {
         if l.living && !m.living {
             // It died: its last struggle is counted from here.
             l.doll.lived = m.lived;
+            // The dead lose hats that the downed keep.
+            l.meshes = None;
         }
         l.living = m.living;
         l.doll.lived = l.doll.lived.max(m.lived);
@@ -1670,6 +1873,7 @@ impl Scene {
             skin = None;
         }
         let now = self.now;
+        let (which, hat) = self.hat_of(id, baby);
         let Some(l) = self.lying.get_mut(&id) else {
             return;
         };
@@ -1707,13 +1911,13 @@ impl Scene {
         // A small one's clothes are made for another shape.
         if !baby && skin.is_some() {
             let pieces = &l.remains.parts.pieces;
-            let cut: Vec<_> = pieces
+            let cut: Vec<Wearer> = pieces
                 .iter()
-                .map(|f| (usize::from(f.part), ends(layout, f.part.into(), f.keep.ones())))
+                .map(|f| Wearer::new(layout, f.part.into(), std::borrow::Cow::Borrowed(&f.keep)))
                 .collect();
             let film = |i: usize| film(&meshes[i]);
             let worn = &l.remains.worn;
-            l.worn = self.wardrobe.dress(host, species, main, &texture, worn, &cut, film, pack.is_none());
+            l.worn = self.wardrobe.dress(host, species, main, &texture, worn, &cut, film, pack.is_none(), which);
             if let (Some((model, fit)), Some(bones)) = (pack, &bones) {
                 for (o, f) in l.worn.iter_mut().zip(pieces) {
                     o.cloths.extend(trimmings(layout, f, model, fit, bones, &texture));
@@ -1733,6 +1937,41 @@ impl Scene {
         if let Some(ends) = torn {
             self.halves.push((id, ends));
         }
+        if let Some((piece, at, scale)) = hat
+            && let Some(l) = self.lying.get(&id)
+        {
+            let (key, worn, texture) = (l.key(id), l.remains.worn.clone(), l.texture.clone());
+            let f = l.remains.parts.pieces[piece].clone();
+            let on = Wearer::new(layout, f.part.into(), std::borrow::Cow::Owned(f.keep));
+            self.throw_hat(host, key, (species, main, &texture, &worn), on, at, scale);
+        }
+    }
+    /// What a body still wears on its head, and when its hat leaves it now, which piece it leaves and
+    /// where that is.
+    fn hat_of(&mut self, id: u32, baby: bool) -> (Which, Option<(usize, Pose, f64)>) {
+        let Some(l) = self.lying.get(&id) else { return (Which::All, None) };
+        let (layout, key) = (l.remains.layout, l.key(id));
+        if self.bare.contains(&key) {
+            return (Which::Bare, None);
+        }
+        let pieces = &l.remains.parts.pieces;
+        let head = pieces.iter().position(|f| SPECIES[layout.species].body.parts[usize::from(f.part)].role == Role::Head);
+        let Some(i) = head.filter(|_| !baby) else { return (Which::All, None) };
+        let on = Wearer::new(layout, pieces[i].part.into(), std::borrow::Cow::Borrowed(&pieces[i].keep));
+        let helmet = l.remains.worn.iter().any(|w| match w {
+            Worn::Gear { layer, .. } => layer.ends_with("#helmet"),
+            Worn::Item { place, .. } => *place == crate::dress::Place::Head,
+            _ => false,
+        });
+        if !self.loses_hat(key, layout.species, on.missing(), l.living, helmet) {
+            return (Which::All, None);
+        }
+        // One that lay there before it came into view lost it long ago.
+        let fresh = l.phase == Phase::Moving && (l.age < 40 || self.struck.contains_key(&key));
+        let (b, scale) = (&l.doll.bodies[i], l.remains.stand.scale);
+        let at = Pose { p: add(l.remains.origin, b.pose.apply(mul(b.com, -scale / 16.0))), q: b.pose.q };
+        self.bare.insert(key);
+        (Which::Bare, fresh.then_some((i, at, scale)))
     }
 
     /// One tick of what moves and bleeds.
@@ -1820,7 +2059,8 @@ impl Scene {
             }
             l.arteries.retain(|a| !a.dry());
             // What the heart no longer pushes out, its own weight does, from the lowest wound.
-            let bleeds = l.phase == Phase::Settled || l.living && l.age > 60 && !l.mouths.is_empty();
+            // A body with no wound has nothing to let it out by.
+            let bleeds = (l.phase == Phase::Settled || l.age > 60) && !l.mouths.is_empty();
             if bleeds && l.owed > 0.5 && looks.pools {
                 let low = l
                     .mouths
@@ -1833,7 +2073,7 @@ impl Scene {
                     .min_by(|a, b| a[1].total_cmp(&b[1]));
                 if let Some(at) = low {
                     let slow = if l.living { 0.35 } else { 1.0 };
-                    let out = (l.owed * SEEPS * slow).max(0.4 * slow).min(l.owed);
+                    let out = (l.owed * SEEPS * slow).max(0.5 * slow).min(l.owed);
                     l.owed -= out;
                     seeps.push((add(l.remains.origin, at), out, looks.color(tissue)));
                 }
@@ -1864,8 +2104,8 @@ impl Scene {
             if !w.shown || !tissue.bleeds() {
                 continue;
             }
-            // A stump, a hanging limb or a big hole never quite stops.
-            let open = w.dangling || w.lost.contains(&true) || w.gone > 40;
+            // Only a scratch ever stops.
+            let open = w.dangling || w.lost.contains(&true) || w.gone > 5;
             // It keeps until the body has been drawn, and it is known where its wounds are.
             let Some((stand, poses)) = &w.seen else {
                 continue;
@@ -1904,6 +2144,13 @@ impl Scene {
         let Some(level) = level else { return };
         let ground = Here::new(host, level, looks);
         self.hang_guts(host, &ground, looks, &mut rng);
+        self.let_fall(host, &ground, &mut rng);
+        self.hats_tick(host, &ground, &mut rng);
+        if let Some(w) = &me {
+            let vel = mul(w.vel, 0.05);
+            self.gibs.kick(w.lo, w.hi, vel);
+            self.hats.values_mut().for_each(|h| h.kick(w.lo, w.hi, vel));
+        }
         let mut marks: Vec<Mark> = Vec::new();
         if !self.gibs.is_empty() {
             let mut gibs = std::mem::take(&mut self.gibs);
@@ -1954,7 +2201,7 @@ impl Scene {
         }
         let (low, high) = (self.eye.map(|v| v - TREADS), self.eye.map(|v| v + TREADS));
         for e in level.entities_in(host, low, high).unwrap_or_default() {
-            if host.living(e).is_none() || self.lying.contains_key(&e.id()) {
+            if !lives(host, e) || self.lying.contains_key(&e.id()) {
                 continue;
             }
             if let (Some(at), Some([wide, _])) = (e.position(host), e.dimensions(host)) {
@@ -2226,6 +2473,9 @@ fn wounds(
         strange: false,
         hides: Vec::new(),
         extras: Vec::new(),
+        clothes: Vec::new(),
+        gear: Vec::new(),
+        clothed: Vec::new(),
         inner: None,
         texture,
         parts: Vec::new(),
@@ -2404,6 +2654,10 @@ fn trimmings(
 }
 
 impl Lying {
+    /// By what its hat is known: whose body it is, or its own entity `id`.
+    fn key(&self, id: u32) -> u32 {
+        if self.remains.victim == 0 { id } else { self.remains.victim }
+    }
     fn aged(&self) -> Aged {
         let bled = if self.full > 0.0 { 1.0 - self.owed / self.full } else { 0.0 };
         let pale = self.remains.layout.tissue == Tissue::Flesh;

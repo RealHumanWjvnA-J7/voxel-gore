@@ -102,6 +102,16 @@ Set the same preset in the rules file and the settings page. In each cell, check
 - [ ] Slimes of all three sizes: holes where they are hit, clear jelly with the core and eyes in it, lumps when dead, and the small
       ones still come out. A magma cube when dead.
 
+- [ ] On mobs nobody has touched: the panel comes up, and B shows their insides.
+- [ ] The Action line: a skeleton that shoots, a sheep that grazes, a farmer in his field by day and in bed by night, a wolf that
+      follows, a creeper about to go off, a player who eats.
+- [ ] Of ten zombies knocked down, some never try to get up.
+- [ ] Shoot a villager in the robe, and a zombie in leather and one in iron: rags, and holes. Take an arm off one in iron: the rest of
+      the chestplate stays. Nothing it wears is gone for good, and nothing is drawn twice.
+- [ ] Kill villagers, witches and zombies with helmets and pumpkins: hats fly, land, lie, and roll when walked into.
+- [ ] Open a chest with an axe or a shotgun: heart, lungs and liver fall out, bleed, and can be kicked.
+- [ ] A body with open wounds bleeds on for a minute or so. One beaten to death with fists doesn't.
+
 - [ ] Double detail on, in a world of your own: new wounds, chunks, bodies and blood are twice as fine, and as deep and
       wide as before. Turn it on and off in mid-game. Note the frame rate with ten bodies about.
 

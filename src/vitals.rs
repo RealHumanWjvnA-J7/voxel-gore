@@ -29,7 +29,7 @@ pub const LIMBS: f64 = 0.4;
 pub struct Anatomy {
     brain: Vec<(u8, u32)>,
     spine: Vec<(u8, u32)>,
-    heart: Vec<(u8, u32)>,
+    pub heart: Vec<(u8, u32)>,
     organs: Vec<(u8, u32)>,
 }
 impl Anatomy {
@@ -187,6 +187,102 @@ pub struct Doing {
     pub tame: bool,
     pub baby: bool,
     pub down: bool,
+    pub act: Act,
+}
+
+/// What one is at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Act {
+    #[default]
+    Idle,
+    Looking,
+    Wandering,
+    Running,
+    Following,
+    Eating,
+    Drinking,
+    Farming,
+    Working,
+    Talking,
+    Trading,
+    Resting,
+    Sleeping,
+    GoingHome,
+    Playing,
+    Breeding,
+    Laying,
+    Pollinating,
+    Begging,
+    Sitting,
+    Guarding,
+    Giving,
+    Calling,
+    Carrying,
+    Riding,
+    Swimming,
+    Flying,
+    Climbing,
+    Hiding,
+    Fleeing,
+    Hunting,
+    Fighting,
+    Shooting,
+    Casting,
+    Blocking,
+    Exploding,
+    Using,
+    Burning,
+    Unconscious,
+    BleedingOut,
+    LyingDown,
+    GettingUp,
+}
+impl Act {
+    /// The key of each one's name, in order.
+    pub const ALL: [&str; 42] = [
+        "idle",
+        "looking",
+        "wandering",
+        "running",
+        "following",
+        "eating",
+        "drinking",
+        "farming",
+        "working",
+        "talking",
+        "trading",
+        "resting",
+        "sleeping",
+        "going_home",
+        "playing",
+        "breeding",
+        "laying",
+        "pollinating",
+        "begging",
+        "sitting",
+        "guarding",
+        "giving",
+        "calling",
+        "carrying",
+        "riding",
+        "swimming",
+        "flying",
+        "climbing",
+        "hiding",
+        "fleeing",
+        "hunting",
+        "fighting",
+        "shooting",
+        "casting",
+        "blocking",
+        "exploding",
+        "using",
+        "burning",
+        "unconscious",
+        "bleeding_out",
+        "lying_down",
+        "getting_up",
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -289,7 +385,7 @@ impl Vitals {
         self.blood = (self.blood - self.loss * STEP).max(0.0);
         // It clots, the big wounds slowest.
         let wide = if self.full > 0.0 { (self.loss / self.full / 0.05).min(1.0) } else { 0.0 };
-        self.loss *= 1.0 - 0.055 * (1.0 - 0.6 * wide);
+        self.loss *= 1.0 - 0.04 * (1.0 - 0.6 * wide);
         if self.loss < self.full * 0.0002 {
             self.loss = 0.0;
             self.blood = (self.blood + self.full * 0.0009).min(self.full);
@@ -395,6 +491,7 @@ impl Vitals {
             pain: self.pain as f32,
             panic: self.panic as f32,
             mood: self.mood(d) as u8,
+            act: d.act as u8,
         }
     }
 }
@@ -414,6 +511,7 @@ pub struct Chart {
     pub pain: f32,
     pub panic: f32,
     pub mood: u8,
+    pub act: u8,
 }
 /// A player looks at a creature and wants to know.
 #[derive(Clone, Debug, PartialEq, PayloadCodec)]

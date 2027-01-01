@@ -55,6 +55,14 @@ player who carries one draws a point of it to their hand. The server decides bot
 - No layer of the game's own that a villager or a sheep wears can be hidden or tinted.
 - The thing in the first-person hand can't be tinted. `render_hand` can leave it out, and `item_tinted` draws it again.
 
+## What a client knows
+
+- `ClientHost::living` answers for the local player alone: for every other creature it is none. Anything that asks it to tell
+  creatures from things finds nobody. `EntityRef::kind`, `bounding_box`, `position` and `LevelRef::entities_in` do work for all.
+- So what others wear isn't known either. The server sends it for the wounded (`voxel_gore:worn`).
+- `MobRef::goals` names a mob's goals and which of them run. Mobs with a brain have none, and their activity isn't told.
+- A model with a texture can only be drawn along with an entity, not freely in the world.
+
 ## Who dies
 
 - `living_damage_pre` comes after armour and lets a hit's damage be lowered, so that a weapon leaves a sliver of health.

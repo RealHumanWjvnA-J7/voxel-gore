@@ -13,7 +13,7 @@ use crate::model::{JELLY_WIDE, Role, SPECIES, Tissue, category, species_index};
 use crate::nerve::Life;
 use crate::ragdoll::{Assembly, Ragdoll, Stand, Walker, assemble};
 use crate::state::{
-    MOTION, Motion, Phase, REMAINS, REMAINS_KIND, Remains, SINK_TICKS, Splash, WOUNDS,
+    MOTION, Motion, Phase, REMAINS, REMAINS_KIND, Remains, SINK_TICKS, Splash, WORN, WOUNDS,
 };
 use crate::voxel::{BodyState, Layout};
 use mod_api::{
@@ -25,6 +25,7 @@ use mod_api::{
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+mod doing;
 mod life;
 pub use life::CHART;
 pub static SPLASH: OnceLock<ToClient<Splash>> = OnceLock::new();
@@ -96,6 +97,8 @@ struct Wounded {
     /// The last hit that marked it: the tick, where from its feet, and the push it gave, blocks a
     /// second.
     blow: Option<(u64, V3, V3)>,
+    /// What clients were told it wears.
+    clothes: Option<Vec<u8>>,
 }
 struct Lying {
     entity: EntityRef,
@@ -543,6 +546,7 @@ impl World {
             health,
             lame,
             blow: None,
+            clothes: None,
         };
         // The item was dropped when the arm was lost; only the slowing comes back.
         w.limbs(host, true, false);
@@ -656,6 +660,7 @@ impl World {
                 health: 0.0,
                 lame: vec![false; layout.parts.len()],
                 blow: None,
+                clothes: None,
             }
         });
         let trunk = |s: &BodyState| -> usize {
@@ -691,6 +696,7 @@ impl World {
             wound.impulse * config.impulse * ratio.clamp(0.2, 1.2),
         );
         w.blow = Some((self.tick, sub(at, feet), push));
+        w.clothe(host);
         w.save(host);
         if !lethal {
             w.limbs(host, config.leg_loss, config.arm_loss);
@@ -1199,7 +1205,7 @@ impl World {
 
     fn heal(&mut self, host: &mut dyn ServerHost, config: &Config) {
         let down: Vec<u32> = self.lying.iter().filter_map(|l| Some(l.living.as_ref()?.entity.id())).collect();
-        let mut mended = Vec::new();
+        let (mut mended, now) = (Vec::new(), self.tick);
         self.wounded.retain(|id, w| {
             if down.contains(id) {
                 return true;
@@ -1211,6 +1217,10 @@ impl World {
                 return false;
             };
             let before = std::mem::replace(&mut w.health, health);
+            if (now / HEAL_EVERY + u64::from(*id)).is_multiple_of(4) {
+                // It may have put something on or off.
+                w.clothe(host);
+            }
             if !config.heal || health <= before || health <= 0.0 {
                 return true;
             }
@@ -1227,6 +1237,7 @@ impl World {
             if w.state.unhurt() {
                 let at = holder(host, w.entity);
                 let _ = WOUNDS.remove(host, at);
+                let _ = WORN.remove(host, at);
                 return false;
             }
             w.save(host);
@@ -1529,6 +1540,20 @@ impl Wounded {
             max_voxels: (budget.max(64) as f64 * self.layout.fineness()) as usize,
         };
         carve::carve(self.layout, &mut self.state, &hit, &limits)
+    }
+    /// Tells what it wears, when that isn't known yet.
+    fn clothe(&mut self, host: &mut dyn ServerHost) {
+        if !self.state.parts.iter().any(|p| p.gone.any()) {
+            return;
+        }
+        let mut all = worn(host, self.entity);
+        all.retain(|w| matches!(w, Worn::Layer { .. } | Worn::Gear { .. }));
+        let bytes = crate::state::encode_worn(&all);
+        if self.clothes.as_ref() != Some(&bytes) {
+            let at = holder(host, self.entity);
+            let _ = WORN.set(host, at, bytes.clone());
+            self.clothes = Some(bytes);
+        }
     }
     fn save(&self, host: &mut dyn ServerHost) {
         let at = holder(host, self.entity);

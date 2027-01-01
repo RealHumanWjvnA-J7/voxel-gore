@@ -187,7 +187,21 @@ fn tries(by: &Life, life: f64, stands: f64, legs: f64, whole: usize, brain: f64)
         _ => 0.24 * brain,
     };
     let mut at = stands + 22.0 + 45.0 * random(seed, 60);
-    for n in 0..24 {
+    // Not everyone has the will. Some stay where they fell, and some give it up after a try or two.
+    // The worse they are, the more of them.
+    let weak = (1.0 - chance).clamp(0.0, 1.0);
+    let sure = by.living && chance > 0.99;
+    let will = random(seed, 57);
+    let gives_up = if sure { 0.0 } else { 0.3 + 0.35 * weak };
+    if will < gives_up {
+        return out;
+    }
+    let most = if !sure && will < gives_up + 0.22 { 1 + usize::from(random(seed, 58) < 0.5) } else { 24 };
+    if !sure {
+        // And it takes them a while.
+        at += 160.0 * weak * random(seed, 59);
+    }
+    for n in 0..most as u64 {
         let dice = |k: u64| random(seed, 61 + n * 5 + k);
         let long = 26.0 + 18.0 * dice(0);
         if at + long > if by.living { life } else { life * 0.72 } {
@@ -318,6 +332,11 @@ impl Nerves {
         let chest = turned(self.chest).then_local(self.model[self.chest]?);
         let ahead = chest.rotate([0.0, 0.0, -1.0]);
         Some(norm_or([ahead[0], 0.0, ahead[2]], [0.0, 0.0, 1.0]))
+    }
+    /// Whether it is on its way up at tick `t`.
+    pub fn rising(&self, t: u32) -> bool {
+        let t = f64::from(t);
+        self.tries.iter().any(|y| (y.from..y.from + y.long * y.fails.min(1.0)).contains(&t))
     }
     /// Picks what the muscles do this tick, `t` ticks after death.
     pub fn plan(&self, t: u32, felt: &[Felt]) -> Effort {
@@ -571,5 +590,28 @@ impl Nerves {
             }
         }
         e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_everyone_tries_to_get_up() {
+        let count = |rises: f64| {
+            let of = |seed| tries(&Life { seconds: 32.0, seed, living: true, rises, ..Life::default() }, 640.0, 0.0, 1.0, 2, 1.0);
+            let all: Vec<usize> = (0..400).map(|s| of(s).len()).collect();
+            let never = all.iter().filter(|n| **n == 0).count();
+            let once_or_twice = all.iter().filter(|n| (1..3).contains(*n)).count();
+            let up = (0..400).filter(|s| of(*s).last().is_some_and(|t| t.fails > 1.0)).count();
+            (never, once_or_twice, up)
+        };
+        // At their best after a knock-down, and badly hurt.
+        let (never, few, up) = count(0.6);
+        assert!((140..210).contains(&never) && few > 60 && (120..240).contains(&up), "{never} {few} {up}");
+        let (never, _, up) = count(0.15);
+        assert!((210..270).contains(&never) && (20..130).contains(&up), "{never} {up}");
+        assert_eq!(count(1.0).0, 0);
     }
 }

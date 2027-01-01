@@ -6,7 +6,7 @@
 //! it and hands each piece of the body its share ([`Wardrobe::dress`]).
 use crate::math::{Pose, Quat, V3, add, mul, sub};
 use crate::model::{PartDef, Role, SPECIES, Species};
-use crate::voxel::{Layout, texels};
+use crate::voxel::{Bits, Layout, texels};
 use mod_api::{
     BlockEntityDrawContext, BlockKey, ClientHost, Compound, EntityRef, EquipmentSlot, Identifier,
     ItemDisplayContext, ItemStack, ModelPart,
@@ -268,7 +268,7 @@ struct Baked {
 type Sheet = (String, Option<u32>);
 #[derive(Default)]
 pub struct Wardrobe {
-    baked: HashMap<(usize, String, Take), Option<Arc<Baked>>>,
+    baked: HashMap<(usize, String, Take), Arc<Baked>>,
     /// By asset and kind of wearer.
     assets: HashMap<(String, String), Vec<Sheet>>,
 }
@@ -337,6 +337,9 @@ enum Take {
     All,
     /// What the body itself hasn't got a box for, such as horns and hats.
     Extras,
+    /// Of these all but the hat, and the hat alone.
+    Bare,
+    Hat,
     /// The chests a donkey may carry.
     Chests,
 }
@@ -351,7 +354,7 @@ fn take_apart(species: &Species, tree: &ModelPart, take: Take) -> Baked {
     if take == Take::Chests {
         all.retain(|(_, names, _)| names.iter().any(|n| n.contains("chest")));
     }
-    if take == Take::Extras {
+    if matches!(take, Take::Extras | Take::Bare | Take::Hat) {
         let hidden = |names: &[String]| {
             let word = |w: &str| names.iter().any(|n| n.contains(w));
             // Drawn only when worn, or not at all by the creature as it is.
@@ -392,6 +395,12 @@ fn take_apart(species: &Species, tree: &ModelPart, take: Take) -> Baked {
             }
         }
     }
+    if matches!(take, Take::Bare | Take::Hat) && hatted(species.kind) {
+        let hat = |names: &[String]| names.iter().any(|n| n.starts_with("hat"));
+        all.retain(|(_, names, _)| hat(names) == (take == Take::Hat));
+    } else if take == Take::Hat {
+        all.clear();
+    }
     let mut parts = vec![Vec::new(); defs.len()];
     for (i, _, faces) in all {
         let rest = defs[i].rest();
@@ -426,6 +435,147 @@ pub fn ends(layout: &Layout, part: usize, keep: impl Iterator<Item = usize>) -> 
         hi: std::array::from_fn(|a| if has.1[a] < all.1[a] - 0.9 { has.1[a] + half } else { f64::INFINITY }),
     }
 }
+/// What something is worn on: a piece of part `part`, the voxels it has, and where it ends.
+pub struct Wearer<'a> {
+    pub layout: &'a Layout,
+    pub part: usize,
+    pub keep: std::borrow::Cow<'a, Bits>,
+    pub ends: Ends,
+}
+impl<'a> Wearer<'a> {
+    pub fn new(layout: &'a Layout, part: usize, keep: std::borrow::Cow<'a, Bits>) -> Self {
+        let ends = ends(layout, part, keep.ones());
+        Self { layout, part, keep, ends }
+    }
+    /// What the wounds `gone` left of a living body's part.
+    pub fn left(layout: &'a Layout, part: usize, gone: &Bits) -> Self {
+        let mut keep = Bits::new(layout.parts[part].len());
+        (0..layout.parts[part].len()).filter(|i| !gone.get(*i)).for_each(|i| keep.set(i, true));
+        Self::new(layout, part, std::borrow::Cow::Owned(keep))
+    }
+    /// How much of the part is missing, in voxels of a texel.
+    pub fn missing(&self) -> f64 {
+        (self.layout.parts[self.part].len() - self.keep.count()) as f64 / self.layout.fineness()
+    }
+    /// Whether the body still is under `at`, on its surface or off it.
+    fn under(&self, at: V3) -> bool {
+        let p = &self.layout.parts[self.part];
+        let off = |g: &crate::voxel::Grid| -> f64 {
+            (0..3)
+                .map(|a| {
+                    let (lo, long) = (f64::from(g.def.min[a]), f64::from(g.def.size[a]));
+                    (lo - at[a]).max(at[a] - lo - long).max(0.0).powi(2)
+                })
+                .sum()
+        };
+        let Some(g) = p.grids.iter().min_by(|a, b| off(a).total_cmp(&off(b))) else { return true };
+        let cell = std::array::from_fn(|a| {
+            let along = (at[a] - f64::from(g.def.min[a])) / texels(self.layout.vs);
+            (along.max(0.0) as usize).min(g.n[a] - 1)
+        });
+        self.keep.get(g.index(cell))
+    }
+    /// What the wounds left of `faces`. Cloth rips about a wound, in rags; metal has the wound's own
+    /// hole. What lies over whole skin stays as it is.
+    fn tear(&self, faces: &[Face], soft: bool) -> Vec<Face> {
+        if self.keep.count() == self.layout.parts[self.part].len() {
+            return faces.to_vec();
+        }
+        let mut out = Vec::with_capacity(faces.len());
+        for f in faces {
+            self.tear_face(f, soft, &mut out);
+        }
+        out
+    }
+    fn tear_face(&self, f: &Face, soft: bool, out: &mut Vec<Face>) {
+        let (across, down) = (sub(f.at[3], f.at[0]), sub(f.at[1], f.at[0]));
+        let cells = |v: V3| (crate::math::len(v).round() as usize).clamp(1, 32);
+        let (nu, nv) = (cells(across), cells(down));
+        let on = |u: f64, v: f64| add(f.at[0], add(mul(across, u / nu as f64), mul(down, v / nv as f64)));
+        let stays = |u: usize, v: usize| {
+            let mid = on(u as f64 + 0.5, v as f64 + 0.5);
+            if !self.under(mid) {
+                return false;
+            }
+            if !soft {
+                return true;
+            }
+            // How far it is ripped differs from thread to thread.
+            let far = 0.4 + 1.7 * ragged(mid, self.part);
+            let ways = [(far, 0.0), (-far, 0.0), (0.0, far), (0.0, -far)];
+            let near = |(x, y): (f64, f64)| {
+                let (x, y) = (x * nu as f64 / crate::math::len(across).max(0.1), y * nv as f64 / crate::math::len(down).max(0.1));
+                on((u as f64 + 0.5 + x).clamp(0.0, nu as f64), (v as f64 + 0.5 + y).clamp(0.0, nv as f64))
+            };
+            ways.into_iter().all(|w| self.under(near(w)))
+        };
+        // The runs of cells that stay, a row at a time; rows alike are one.
+        let mut open: Vec<(usize, usize, usize)> = Vec::new();
+        let mut done: Vec<[usize; 4]> = Vec::new();
+        for v in 0..=nv {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for u in (0..nu).filter(|u| v < nv && stays(*u, v)) {
+                match runs.last_mut().filter(|r| r.1 == u) {
+                    Some(r) => r.1 += 1,
+                    None => runs.push((u, u + 1)),
+                }
+            }
+            open.retain(|&(a, b, from)| {
+                let goes_on = runs.contains(&(a, b));
+                if !goes_on {
+                    done.push([a, from, b, v]);
+                }
+                goes_on
+            });
+            for (a, b) in runs {
+                if !open.iter().any(|o| (o.0, o.1) == (a, b)) {
+                    open.push((a, b, v));
+                }
+            }
+        }
+        if done == [[0, 0, nu, nv]] {
+            out.push(*f);
+            return;
+        }
+        let uv = |u: f64, v: f64| -> [f32; 2] {
+            let (u, v) = ((u / nu as f64) as f32, (v / nv as f64) as f32);
+            std::array::from_fn(|k| f.uv[0][k] + (f.uv[3][k] - f.uv[0][k]) * u + (f.uv[1][k] - f.uv[0][k]) * v)
+        };
+        for [u0, v0, u1, v1] in done {
+            let c = [(u0, v0), (u0, v1), (u1, v1), (u1, v0)].map(|(u, v)| (u as f64, v as f64));
+            out.push(Face { at: c.map(|(u, v)| on(u, v)), uv: c.map(|(u, v)| uv(u, v)) });
+        }
+    }
+    fn cloth(&self, faces: &[Face], soft: bool) -> Option<ModelPart> {
+        model(&self.tear(faces, soft), &self.ends)
+    }
+}
+/// 0 to 1, always the same for one place on a part.
+fn ragged(at: V3, part: usize) -> f64 {
+    let n = at.iter().fold(part as u64 + 7, |n, v| {
+        (n ^ (v * 2.0).round() as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23)
+    });
+    (n >> 11) as f64 / (1_u64 << 53) as f64
+}
+/// Whether what is worn is cloth, leather or wool, and not metal.
+fn soft(asset: &str) -> bool {
+    ["leather", "wool", "carpet", "turtle", "cloth"].iter().any(|w| asset.contains(w))
+}
+
+/// Which of what is worn is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    All,
+    /// All but what is on the head and comes off it.
+    Bare,
+    /// Only that.
+    Hat,
+}
+/// Kinds whose own model wears a hat.
+pub fn hatted(kind: &str) -> bool {
+    matches!(kind.trim_start_matches("minecraft:"), "villager" | "zombie_villager" | "witch")
+}
+
 /// Cuts `f` off at the ends, and gives what is left as quads.
 fn cut(f: &Face, ends: &Ends, out: &mut Vec<ModelPolygon>) {
     let mut poly: Vec<(V3, [f32; 2])> = f.at.into_iter().zip(f.uv).collect();
@@ -478,7 +628,32 @@ pub fn trimmed(sides: impl Iterator<Item = ([V3; 4], [[f32; 2]; 4])>, ends: &End
     model(&faces, ends)
 }
 
+/// A face to dress: its corners and where they are on the texture.
+pub type Side = ([V3; 4], [[f32; 2]; 4]);
+impl Which {
+    fn takes(self, hat: bool) -> bool {
+        self == Self::All || (self == Self::Hat) == hat
+    }
+}
+
 impl Outfit {
+    pub fn is_empty(&self) -> bool {
+        self.cloths.is_empty() && self.items.is_empty() && self.blocks.is_empty()
+    }
+    /// The box around it, in the frame of the head `def` it is on.
+    pub fn span(&self, def: &PartDef) -> (V3, V3) {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut take = |p: V3| (0..3).for_each(|a| (lo[a], hi[a]) = (lo[a].min(p[a]), hi[a].max(p[a])));
+        for v in self.cloths.iter().flat_map(|c| &c.part.polygons).flat_map(|p| &p.vertices) {
+            take(v.pos.map(f64::from));
+        }
+        if !self.items.is_empty() || !self.blocks.is_empty() {
+            let b = &def.boxes[0];
+            take(b.min.map(f64::from));
+            take(std::array::from_fn(|a| f64::from(b.min[a]) + f64::from(b.size[a])));
+        }
+        (lo, hi)
+    }
     /// Draws it under the pose of its part's own frame, in blocks. `tint` goes over the clothes.
     pub fn draw(&self, def: &PartDef, seed: i32, tint: u32, draw: &mut dyn BlockEntityDrawContext) {
         for c in &self.cloths {
@@ -557,29 +732,31 @@ impl Wardrobe {
     }
     fn baked(&mut self, host: &dyn ClientHost, species: usize, layer: &str, take: Take) -> Option<Arc<Baked>> {
         let key = (species, layer.to_owned(), take);
-        self.baked
-            .entry(key)
-            .or_insert_with(|| {
-                let tree = host.bake_layer(layer)?;
-                Some(Arc::new(take_apart(&SPECIES[species], &tree, take)))
-            })
-            .clone()
+        // What can't be had now isn't given up: the next body asks again.
+        if let Some(b) = self.baked.get(&key) {
+            return Some(b.clone());
+        }
+        let b = Arc::new(take_apart(&SPECIES[species], &host.bake_layer(layer)?, take));
+        self.baked.insert(key, b.clone());
+        Some(b)
     }
     /// The horns, hats and outer clothes the creature's own model has over its body's boxes.
-    pub fn extras(&mut self, host: &dyn ClientHost, species: usize, layer: &str, part: usize, ends: &Ends) -> Option<ModelPart> {
-        let baked = self.baked(host, species, layer, Take::Extras)?;
-        model(baked.parts.get(part)?, ends)
+    pub fn extras(&mut self, host: &dyn ClientHost, species: usize, layer: &str, on: &Wearer, bare: bool) -> Option<ModelPart> {
+        let baked = self.baked(host, species, layer, if bare { Take::Bare } else { Take::Extras })?;
+        on.cloth(baked.parts.get(on.part)?, true)
     }
     /// An equipment asset's textures for one kind of wearer, and the colour each has undyed: none
     /// for one that no dye changes, 0 for one that shows only when dyed.
     fn textures(&mut self, host: &dyn ClientHost, asset: &str, kind: &str) -> &[Sheet] {
-        self.assets.entry((asset.to_owned(), kind.to_owned())).or_insert_with(|| {
+        let key = (asset.to_owned(), kind.to_owned());
+        if !self.assets.contains_key(&key) {
             let (space, name) = asset.split_once(':').unwrap_or(("minecraft", asset));
-            Identifier::parse(&format!("{space}:equipment/{name}.json"))
-                .ok()
-                .and_then(|id| host.resource(PackType::ClientResources, &id))
-                .map_or(Vec::new(), |bytes| layers_in(&bytes, asset, kind))
-        })
+            let file = Identifier::parse(&format!("{space}:equipment/{name}.json")).ok();
+            let bytes = file.and_then(|id| host.resource(PackType::ClientResources, &id));
+            let Some(bytes) = bytes else { return &[] };
+            self.assets.insert(key.clone(), layers_in(&bytes, asset, kind));
+        }
+        &self.assets[&key]
     }
 
     /// Shares what was worn out among a body's pieces. `skin` gives the quads of a piece's own
@@ -592,23 +769,29 @@ impl Wardrobe {
         main: &str,
         texture: &str,
         worn: &[Worn],
-        pieces: &[(usize, Ends)],
-        skin: impl Fn(usize) -> Option<ModelPart>,
+        pieces: &[Wearer],
+        skin: impl Fn(usize) -> Vec<Side>,
         own: bool,
+        which: Which,
     ) -> Vec<Outfit> {
         let s = &SPECIES[species];
         let mut out: Vec<Outfit> = pieces.iter().map(|_| Outfit::default()).collect();
-        let mut share = |baked: &Baked, texture: &str, tint: u32, foil: bool| {
-            for (o, (part, ends)) in out.iter_mut().zip(pieces) {
-                if let Some(part) = model(&baked.parts[*part], ends) {
+        let mut share = |baked: &Baked, texture: &str, tint: u32, foil: bool, soft: bool| {
+            for (o, on) in out.iter_mut().zip(pieces) {
+                if let Some(part) = on.cloth(&baked.parts[on.part], soft) {
                     o.cloths.push(Cloth { part, texture: texture.to_owned(), tint, foil });
                 }
             }
         };
         // A resource pack's model has trimmings of its own.
-        let extras = if own { self.baked(host, species, main, Take::Extras) } else { None };
+        let take = match which {
+            Which::All => Take::Extras,
+            Which::Bare => Take::Bare,
+            Which::Hat => Take::Hat,
+        };
+        let extras = if own { self.baked(host, species, main, take) } else { None };
         if let Some(b) = &extras {
-            share(b, texture, 0xFF_FFFF, false);
+            share(b, texture, 0xFF_FFFF, false, true);
         }
         let mut painted = Vec::new();
         for w in worn {
@@ -616,16 +799,16 @@ impl Wardrobe {
                 // Painted over the body itself, and what its own model has over it.
                 Worn::Layer { layer, texture, tint } if layer == s.layer => {
                     if let Some(b) = &extras {
-                        share(b, texture, *tint, false);
+                        share(b, texture, *tint, false, true);
                     }
                     painted.push((texture, *tint));
                 }
-                Worn::Layer { layer, texture, tint } => {
+                Worn::Layer { layer, texture, tint } if which != Which::Hat => {
                     if let Some(b) = self.baked(host, species, layer, Take::All) {
-                        share(&b, texture, *tint, false);
+                        share(&b, texture, *tint, false, true);
                     }
                 }
-                Worn::Gear { layer, kind, asset, dye, foil } => {
+                Worn::Gear { layer, kind, asset, dye, foil } if which.takes(layer.ends_with("#helmet")) => {
                     let Some(b) = self.baked(host, species, layer, Take::All) else {
                         continue;
                     };
@@ -635,21 +818,22 @@ impl Wardrobe {
                             Some(0) if dye.is_none() => continue,
                             Some(c) => dye.unwrap_or(*c) & 0xFF_FFFF,
                         };
-                        share(&b, texture, tint, *foil);
+                        share(&b, texture, tint, *foil, soft(asset));
                     }
                 }
-                Worn::Chests => {
+                Worn::Chests if which != Which::Hat => {
                     if let Some(b) = self.baked(host, species, main, Take::Chests) {
-                        share(&b, texture, 0xFF_FFFF, false);
+                        share(&b, texture, 0xFF_FFFF, false, false);
                     }
                 }
-                Worn::Item { .. } => {}
+                _ => {}
             }
         }
-        for (i, o) in out.iter_mut().enumerate() {
+        for (i, o) in out.iter_mut().enumerate().filter(|_| which != Which::Hat && !painted.is_empty()) {
+            let faces: Vec<Face> = skin(i).into_iter().map(|(at, uv)| Face { at, uv }).collect();
             // Under everything else that is worn.
             for (texture, tint) in painted.iter().rev() {
-                if let Some(part) = skin(i) {
+                if let Some(part) = pieces[i].cloth(&faces, true) {
                     let cloth = Cloth { part, texture: (*texture).clone(), tint: *tint, foil: false };
                     o.cloths.insert(0, cloth);
                 }
@@ -657,10 +841,13 @@ impl Wardrobe {
         }
         for w in worn {
             let Worn::Item { place, stack } = w else { continue };
+            if !which.takes(*place == Place::Head) {
+                continue;
+            }
             let Some((Tag::Compound(nbt), _)) = Tag::from_network_bytes(stack, None).ok() else {
                 continue;
             };
-            let holder = pieces.iter().position(|(part, ends)| match (place, s.body.parts[*part].role) {
+            let holder = pieces.iter().position(|Wearer { part, ends, .. }| match (place, s.body.parts[*part].role) {
                 // The end of the arm, where the hand is.
                 (Place::Right, Role::Arm(true)) | (Place::Left, Role::Arm(false)) => ends.hi[1].is_infinite(),
                 (Place::Head, Role::Head) => ends.lo[1].is_infinite(),
@@ -676,10 +863,10 @@ impl Wardrobe {
                 None => out[i].items.push((*place, stack)),
             }
         }
-        if s.kind == "minecraft:mooshroom" {
+        if s.kind == "minecraft:mooshroom" && which != Which::Hat {
             let kind = if texture.contains("brown") { "brown" } else { "red" };
             let block = host.block_key(&format!("minecraft:{kind}_mushroom"));
-            for (o, (part, ends)) in out.iter_mut().zip(pieces) {
+            for (o, Wearer { part, ends, .. }) in out.iter_mut().zip(pieces) {
                 let role = s.body.parts[*part].role;
                 let fixes: &[Fix] = match role {
                     // The trunk lies: its front is up in its own frame.
@@ -858,6 +1045,57 @@ mod tests {
             let (lo, hi) = span(&model(&parts[head], &WHOLE).unwrap(), 2);
             assert_eq!((lo, hi), (-8.0, 8.0), "{kind}");
         }
+    }
+    #[test]
+    fn cloth_rips_about_a_wound_and_metal_has_its_hole() {
+        let s = species("minecraft:zombie");
+        let all = take_apart(&SPECIES[s], &baked(s, false, 1.0), Take::All);
+        let layout = Layout::of(s, 1);
+        let trunk = SPECIES[s].body.parts.iter().position(|p| p.role == Role::Torso).unwrap();
+        let p = &layout.parts[trunk];
+        let area = |m: &ModelPart| -> f64 {
+            let side = |q: &ModelPolygon, i: usize, k: usize| sub(q.vertices[i].pos.map(f64::from), q.vertices[k].pos.map(f64::from));
+            m.polygons.iter().map(|q| len(crate::math::cross(side(q, 1, 0), side(q, 2, 1)))).sum()
+        };
+        let whole = Wearer::left(layout, trunk, &Bits::new(p.len()));
+        assert_eq!(whole.missing(), 0.0);
+        let uncut = whole.cloth(&all.parts[trunk], true).unwrap();
+        assert_eq!(uncut.polygons.len(), 6, "nothing is ripped yet");
+        // A hole of four by four texels in the chest.
+        let mut gone = Bits::new(p.len());
+        for i in 0..p.len() {
+            let c = p.centre(i, 1);
+            gone.set(i, c[0].abs() < 2.0 && (3.0..7.0).contains(&c[1]) && c[2] < 0.0);
+        }
+        let hurt = Wearer::left(layout, trunk, &gone);
+        let metal = hurt.cloth(&all.parts[trunk], false).unwrap();
+        let cloth = hurt.cloth(&all.parts[trunk], true).unwrap();
+        let (holed, ripped) = (area(&uncut) - area(&metal), area(&uncut) - area(&cloth));
+        assert!((14.0..26.0).contains(&holed), "{holed}");
+        assert!(ripped > holed + 6.0 && ripped < holed * 4.0, "{ripped} of {holed}");
+        assert!(metal.polygons.len() < 20 && cloth.polygons.len() < 60, "{} {}", metal.polygons.len(), cloth.polygons.len());
+        // The back is whole, and every texel is where it was.
+        let back = |m: &ModelPart| m.polygons.iter().filter(|q| q.normal[2] > 0.5).count();
+        assert_eq!((back(&metal), back(&cloth)), (1, 1));
+        assert!(soft("minecraft:leather") && !soft("minecraft:iron"));
+    }
+    #[test]
+    fn a_hat_comes_off_whole_and_a_nose_stays() {
+        let s = species("minecraft:villager");
+        let head = SPECIES[s].body.parts.iter().position(|p| p.role == Role::Head).unwrap();
+        let take = |t| take_apart(&SPECIES[s], &baked(s, true, 0.5), t).parts[head].len();
+        assert_eq!((take(Take::Extras), take(Take::Hat), take(Take::Bare)), (12, 12, 0));
+        // A zombie's outer head is no hat.
+        let z = species("minecraft:zombie");
+        let take = |t| take_apart(&SPECIES[z], &baked(z, true, 0.5), t).parts[head].len();
+        assert_eq!((take(Take::Hat), take(Take::Bare)), (0, 12));
+        let on = Wearer::left(Layout::of(s, 1), head, &Bits::new(Layout::of(s, 1).parts[head].len()));
+        let hat = take_apart(&SPECIES[s], &baked(s, true, 0.5), Take::Hat);
+        let mut o = Outfit::default();
+        assert!(o.is_empty());
+        o.cloths.push(Cloth { part: on.cloth(&hat.parts[head], true).unwrap(), texture: "x".into(), tint: 0, foil: false });
+        let (lo, hi) = o.span(&SPECIES[s].body.parts[head]);
+        assert_eq!((lo[2], hi[2]), (-8.0, 8.0));
     }
     #[test]
     fn armour_goes_with_its_limb_and_is_cut_where_that_is() {

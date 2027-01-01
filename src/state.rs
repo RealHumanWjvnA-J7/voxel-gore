@@ -3,6 +3,7 @@
 //! | what | how | when | saved |
 //! |---|---|---|---|
 //! | a living body's wounds ([`WOUNDS`]) | attachment on the entity or player | once a hit, once a healing step | yes |
+//! | what a wounded one wears ([`WORN`]) | attachment on the entity or player | when it is wounded, and when it changes | yes |
 //! | a ragdoll's or chunk's make-up ([`REMAINS`]) | attachment on its own entity | once, as it appears | no |
 //! | where its pieces are ([`MOTION`]) | attachment on its own entity | twice a second while it moves, once as it settles | no |
 //! | blood and its direction ([`Splash`]) | payload to players near | once a hit | no |
@@ -38,6 +39,19 @@ const fn bytes(name: &'static str) -> AttachmentType<Vec<u8>> {
 pub static WOUNDS: AttachmentType<Vec<u8>> = bytes("wounds");
 pub static REMAINS: AttachmentType<Vec<u8>> = bytes("remains");
 pub static MOTION: AttachmentType<Vec<u8>> = bytes("motion");
+
+/// What a wounded one wears that its wounds tear: its clothes and armour.
+pub static WORN: AttachmentType<Vec<u8>> = bytes("worn");
+pub fn encode_worn(all: &[Worn]) -> Vec<u8> {
+    let mut o = Out::default();
+    o.worn(all);
+    o.0
+}
+pub fn decode_worn(bytes: &[u8]) -> Option<Vec<Worn>> {
+    let mut i = In(bytes);
+    let worn = i.worn()?;
+    i.0.is_empty().then_some(worn)
+}
 
 /// Blood at a hit.
 #[derive(Clone, Debug, PartialEq, PayloadCodec)]
@@ -114,6 +128,32 @@ impl Out {
         self.u8(v.len().min(255) as u8);
         self.0.extend(v.bytes().take(255));
     }
+    fn worn(&mut self, all: &[Worn]) {
+        self.u8(all.len().min(255) as u8);
+        for w in all.iter().take(255) {
+            match w {
+                Worn::Layer { layer, texture, tint } => {
+                    self.u8(0);
+                    self.text(layer);
+                    self.text(texture);
+                    self.u32(*tint);
+                }
+                Worn::Gear { layer, kind, asset, dye, foil } => {
+                    self.u8(1);
+                    [layer, kind, asset].iter().for_each(|t| self.text(t));
+                    self.u32(dye.map_or(u32::MAX, |d| d & 0xFF_FFFF));
+                    self.u8((*foil).into());
+                }
+                Worn::Item { place, stack } => {
+                    self.u8(2);
+                    self.u8(*place as u8);
+                    self.u32(stack.len() as u32);
+                    self.0.extend(stack);
+                }
+                Worn::Chests => self.u8(3),
+            }
+        }
+    }
     fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
@@ -129,6 +169,34 @@ impl Out {
 }
 struct In<'a>(&'a [u8]);
 impl In<'_> {
+    fn worn(&mut self) -> Option<Vec<Worn>> {
+        let mut worn = Vec::new();
+        for _ in 0..self.u8()? {
+            worn.push(match self.u8()? {
+                0 => Worn::Layer { layer: self.text()?, texture: self.text()?, tint: self.u32()? },
+                1 => Worn::Gear {
+                    layer: self.text()?,
+                    kind: self.text()?,
+                    asset: self.text()?,
+                    dye: Some(self.u32()?).filter(|d| *d != u32::MAX),
+                    foil: self.u8()? != 0,
+                },
+                2 => {
+                    let place = match self.u8()? {
+                        0 => Place::Right,
+                        1 => Place::Left,
+                        2 => Place::Head,
+                        _ => return None,
+                    };
+                    let n = self.u32()? as usize;
+                    Worn::Item { place, stack: take(&mut self.0, n)?.to_vec() }
+                }
+                3 => Worn::Chests,
+                _ => return None,
+            });
+        }
+        Some(worn)
+    }
     fn text(&mut self) -> Option<String> {
         let n = usize::from(self.u8()?);
         Some(std::str::from_utf8(take(&mut self.0, n)?).ok()?.to_owned())
@@ -203,30 +271,7 @@ impl Remains {
             j.at.iter().for_each(|v| o.f32(f64::from(*v)));
             o.f32(f64::from(j.limit));
         }
-        o.u8(self.worn.len().min(255) as u8);
-        for w in self.worn.iter().take(255) {
-            match w {
-                Worn::Layer { layer, texture, tint } => {
-                    o.u8(0);
-                    o.text(layer);
-                    o.text(texture);
-                    o.u32(*tint);
-                }
-                Worn::Gear { layer, kind, asset, dye, foil } => {
-                    o.u8(1);
-                    [layer, kind, asset].iter().for_each(|t| o.text(t));
-                    o.u32(dye.map_or(u32::MAX, |d| d & 0xFF_FFFF));
-                    o.u8((*foil).into());
-                }
-                Worn::Item { place, stack } => {
-                    o.u8(2);
-                    o.u8(*place as u8);
-                    o.u32(stack.len() as u32);
-                    o.0.extend(stack);
-                }
-                Worn::Chests => o.u8(3),
-            }
-        }
+        o.worn(&self.worn);
         o.0
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -295,31 +340,7 @@ impl Remains {
             }
             parts.joints.push(Joint { a, b, at, limit });
         }
-        let mut worn = Vec::new();
-        for _ in 0..i.u8()? {
-            worn.push(match i.u8()? {
-                0 => Worn::Layer { layer: i.text()?, texture: i.text()?, tint: i.u32()? },
-                1 => Worn::Gear {
-                    layer: i.text()?,
-                    kind: i.text()?,
-                    asset: i.text()?,
-                    dye: Some(i.u32()?).filter(|d| *d != u32::MAX),
-                    foil: i.u8()? != 0,
-                },
-                2 => {
-                    let place = match i.u8()? {
-                        0 => Place::Right,
-                        1 => Place::Left,
-                        2 => Place::Head,
-                        _ => return None,
-                    };
-                    let n = i.u32()? as usize;
-                    Worn::Item { place, stack: take(&mut i.0, n)?.to_vec() }
-                }
-                3 => Worn::Chests,
-                _ => return None,
-            });
-        }
+        let worn = i.worn()?;
         i.0.is_empty().then_some(Self {
             layout,
             victim,
@@ -548,5 +569,16 @@ mod tests {
         let mut bad = Motion::of(Phase::Settled, &doll).encode();
         bad[3..7].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(Motion::decode(&bad).is_none());
+    }
+    #[test]
+    fn clothes_reach_the_client_as_they_are() {
+        let all = vec![
+            Worn::Layer { layer: "minecraft:villager#main".into(), texture: "entity/villager/type/snow".into(), tint: 0xFF_FFFF },
+            Worn::Gear { layer: "minecraft:player#boots".into(), kind: "humanoid".into(), asset: "minecraft:iron".into(), dye: None, foil: true },
+        ];
+        let bytes = encode_worn(&all);
+        assert_eq!(decode_worn(&bytes), Some(all));
+        assert_eq!(decode_worn(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(decode_worn(&[]), None);
     }
 }

@@ -13,7 +13,7 @@ use crate::model::{Role, SPECIES, species_index};
 use crate::nerve::Life;
 use crate::ragdoll::{Assembly, assemble};
 use crate::state::{Phase, REMAINS, Remains};
-use crate::vitals::{Chart, Doing, FINISHED, Fate, LIMBS, Parts, Sort, Vitals};
+use crate::vitals::{Act, Chart, Doing, FINISHED, Fate, LIMBS, Parts, Sort, Vitals};
 use crate::voxel::{Bits, BodyState, Layout};
 use mod_api::{EntityRef, Holder, HurtSource, ServerHost, ToClient};
 use std::collections::HashSet;
@@ -490,6 +490,17 @@ impl World {
         self.tracked.remove(&e.id());
     }
 
+    /// What one that lies is at.
+    fn lying_act(&self, i: usize, v: &Vitals) -> Act {
+        let l = &self.lying[i];
+        let out = v.parts.brain < 0.6 || v.sort == Sort::Alive && v.fate() == Fate::Drops && l.remains.life.rises < 0.05;
+        match () {
+            () if out => Act::Unconscious,
+            () if l.doll.rising() => Act::GettingUp,
+            () if v.loss > 0.5 => Act::BleedingOut,
+            () => Act::LyingDown,
+        }
+    }
     /// Players ask how those are that they look at.
     pub fn charts(&mut self, host: &mut dyn ServerHost, asked: Vec<(u128, u32)>) {
         for (uuid, id) in asked {
@@ -499,12 +510,16 @@ impl World {
             }
             let Some(kind) = e.kind(host).map(|k| k.id(host)) else { continue };
             let vitals = self.tracked.get(&id).map_or_else(|| vitals_of(host, e, &kind), |t| t.vitals);
-            let living = host.living(e);
+            let (living, down) = (host.living(e), self.down(id));
             let doing = Doing {
                 hunts: host.mob(e).is_some_and(|m| m.target(host).is_some()),
                 tame: living.and_then(|l| l.is_tamed(host)) == Some(true),
                 baby: living.and_then(|l| l.baby(host)) == Some(true),
-                down: self.down(id).is_some(),
+                down: down.is_some(),
+                act: match down {
+                    Some(i) => self.lying_act(i, &vitals),
+                    None => super::doing::act(host, e, &kind),
+                },
             };
             if let Some(token) = CHART.get() {
                 let _ = token.send(host, player, &vitals.chart(id, doing));
